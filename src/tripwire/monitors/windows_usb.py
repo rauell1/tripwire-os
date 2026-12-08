@@ -3,18 +3,14 @@
 from __future__ import annotations
 
 import json
-import shutil
-import subprocess
 from typing import Any
 
-from ..core.process import hidden_subprocess_kwargs
 from ..models import TripWireEvent
 from .base import BaseMonitor
+from .powershell import PowerShellSession, shared_session
 
 
-_QUERY = r'''
-$ErrorActionPreference = 'Stop'
-[Console]::OutputEncoding = [System.Text.UTF8Encoding]::new($false)
+USB_QUERY = r'''
 $rows = @(Get-CimInstance -ClassName Win32_DiskDrive -ErrorAction Stop |
   Where-Object { $_.InterfaceType -eq 'USB' } |
   Select-Object Model,SerialNumber,DeviceID,PNPDeviceID,Size,InterfaceType)
@@ -27,27 +23,21 @@ class WindowsUSBStorageMonitor(BaseMonitor):
 
     name = "windows-usb-storage"
 
-    def __init__(self) -> None:
+    def __init__(self, session: PowerShellSession | None = None) -> None:
         self._snapshot: dict[str, dict[str, Any]] | None = None
+        self._session = session or shared_session()
+        self._session.register("usb", USB_QUERY)
 
-    @staticmethod
-    def _powershell() -> str:
-        for candidate in ("powershell.exe", "pwsh.exe", "powershell", "pwsh"):
-            found = shutil.which(candidate)
-            if found:
-                return found
-        raise RuntimeError("PowerShell was not found; USB storage monitoring is unavailable.")
+    def close(self) -> None:
+        self._session.close()
 
     def poll(self) -> list[TripWireEvent]:
-        result = subprocess.run(
-            [self._powershell(), "-NoLogo", "-NoProfile", "-NonInteractive", "-WindowStyle", "Hidden", "-Command", _QUERY],
-            capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=20, check=False,
-            **hidden_subprocess_kwargs(),
-        )
-        if result.returncode != 0:
-            raise RuntimeError(f"Could not enumerate USB storage: {(result.stderr or result.stdout).strip()}")
         try:
-            rows = json.loads(result.stdout.strip() or "[]")
+            output = self._session.query("usb")
+        except RuntimeError as exc:
+            raise RuntimeError(f"Could not enumerate USB storage: {exc}") from exc
+        try:
+            rows = json.loads(output.strip() or "[]")
         except json.JSONDecodeError as exc:
             raise RuntimeError(f"Could not parse USB storage inventory: {exc}") from exc
         if isinstance(rows, dict):

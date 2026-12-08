@@ -7,6 +7,7 @@ import threading
 import time
 from dataclasses import dataclass, field
 from datetime import datetime, time as local_time, timedelta, timezone
+from pathlib import Path
 from typing import Callable, Iterable
 
 from ..config import AppConfig
@@ -71,18 +72,27 @@ class TripWireEngine:
         self._recent_failures: dict[str, datetime] = {}
         self._failed_login_burst: _FailedLoginBurst | None = None
         self.started_at = datetime.now(timezone.utc)
+        # Last error per monitor; a repeating failure is logged once, not every poll.
+        self.monitor_errors: dict[str, str] = {}
 
     def poll_once(self) -> tuple[list[TripWireEvent], list[str]]:
         """Poll each detector independently; one failed adapter won't stop others."""
         events: list[TripWireEvent] = []
         errors: list[str] = []
         for monitor in self.monitors:
+            name = getattr(monitor, "name", type(monitor).__name__)
             try:
                 events.extend(monitor.poll())
             except Exception as exc:
-                message = f"{getattr(monitor, 'name', type(monitor).__name__)}: {exc}"
+                message = f"{name}: {exc}"
                 errors.append(message)
-                self.logger.warning("Monitor poll failed: %s", message)
+                if self.monitor_errors.get(name) != str(exc):
+                    self.logger.warning("Monitor poll failed: %s", message)
+                self.monitor_errors[name] = str(exc)
+            else:
+                if name in self.monitor_errors:
+                    self.logger.info("Monitor %s recovered.", name)
+                    del self.monitor_errors[name]
         events.sort(key=lambda event: event.timestamp)
         for event in events:
             self.process_event(event)
@@ -243,14 +253,47 @@ class TripWireEngine:
             return start <= value < end
         return value >= start or value < end
 
-    def run_forever(self, stop_event: threading.Event | None = None) -> None:
-        """Run as a foreground/user-session agent until interrupted or stopped."""
+    def run_forever(
+        self,
+        stop_event: threading.Event | None = None,
+        *,
+        stop_file: str | Path | None = None,
+        heartbeat: Callable[["TripWireEngine", list[str]], None] | None = None,
+    ) -> None:
+        """Run as a foreground/user-session agent until interrupted or stopped.
+
+        ``stop_file`` is a cooperative stop request: when it appears the loop
+        exits normally so pending burst summaries are flushed and monitors are
+        closed. The wait is sliced so a stop is noticed within about a second
+        even with long poll intervals.
+        """
         stop = stop_event or threading.Event()
+        stop_path = Path(stop_file) if stop_file else None
         self.logger.info("TripWire agent started with %d detector(s).", len(self.monitors))
+
+        def stop_requested() -> bool:
+            if stop.is_set():
+                return True
+            if stop_path is not None and stop_path.exists():
+                self.logger.info("Stop requested through %s.", stop_path.name)
+                stop.set()
+                return True
+            return False
+
         try:
-            while not stop.is_set():
-                self.poll_once()
-                stop.wait(self.config.agent.poll_interval_seconds)
+            while not stop_requested():
+                _events, errors = self.poll_once()
+                if heartbeat is not None:
+                    try:
+                        heartbeat(self, errors)
+                    except Exception as exc:  # status reporting must never stop monitoring
+                        self.logger.debug("Heartbeat failed: %s", exc)
+                deadline = time.monotonic() + self.config.agent.poll_interval_seconds
+                while not stop_requested():
+                    remaining = deadline - time.monotonic()
+                    if remaining <= 0:
+                        break
+                    stop.wait(min(1.0, remaining))
         finally:
             self.flush_pending()
             for monitor in self.monitors:

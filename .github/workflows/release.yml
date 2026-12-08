@@ -152,7 +152,7 @@ jobs:
           - In-app updates: open the **Updates** tab in TripWire OS or run \`tripwire update --apply\`.
 
           ### SHA-256 Checksums
-          All release assets are signed with GitHub build provenance attestations and listed in \`SHA256SUMS.txt\`:
+          All release assets are listed in \`SHA256SUMS.txt\` and have GitHub build provenance attestations (verify with \`gh attestation verify <file> --repo rauell1/tripwire-os\`):
 
           \`\`\`text
           $(cat release-artifacts/SHA256SUMS.txt)

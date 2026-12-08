@@ -10,7 +10,6 @@ from pathlib import Path
 
 from tripwire.core.updater import (
     ReleaseAsset,
-    UpdateCheckResult,
     UpdateError,
     check_for_updates,
     compute_file_sha256,

@@ -15,7 +15,12 @@ class ExternalMountMonitor(BaseMonitor):
 
     name = "external-mounts"
 
-    def __init__(self) -> None:
+    def __init__(self, connected_event: str = "EXTERNAL_MOUNT_ADDED", removed_event: str = "EXTERNAL_MOUNT_REMOVED") -> None:
+        # On Linux the sysfs USB monitor already reports the device itself, so
+        # mounts get their own event names instead of a duplicate USB event.
+        # macOS has no separate USB monitor and passes the USB event names.
+        self.connected_event = connected_event
+        self.removed_event = removed_event
         self._previous: dict[str, dict[str, str]] | None = None
 
     @staticmethod
@@ -53,9 +58,9 @@ class ExternalMountMonitor(BaseMonitor):
             return []
         events: list[TripWireEvent] = []
         for target in sorted(current.keys() - previous.keys()):
-            events.append(TripWireEvent("USB_STORAGE_CONNECTED", source="external mount monitor",
+            events.append(TripWireEvent(self.connected_event, source="external mount monitor",
                                         details={"mount_path": target, **current[target]}))
         for target in sorted(previous.keys() - current.keys()):
-            events.append(TripWireEvent("USB_STORAGE_DISCONNECTED", source="external mount monitor",
+            events.append(TripWireEvent(self.removed_event, source="external mount monitor",
                                         details={"mount_path": target, **previous[target]}))
         return events

@@ -161,6 +161,21 @@ def _validate_https_url(url: str) -> None:
         raise UpdateError(f"Refusing untrusted update host: {host or 'unknown'}")
 
 
+class _ValidatingRedirectHandler(urllib.request.HTTPRedirectHandler):
+    """Apply the HTTPS + GitHub host allowlist to every redirect hop, not just the first URL."""
+
+    def redirect_request(self, req, fp, code, msg, headers, newurl):  # noqa: D401 (stdlib signature)
+        _validate_https_url(newurl)
+        return super().redirect_request(req, fp, code, msg, headers, newurl)
+
+
+_OPENER = urllib.request.build_opener(_ValidatingRedirectHandler())
+
+
+def _urlopen(request: urllib.request.Request, timeout: float):
+    return _OPENER.open(request, timeout=timeout)
+
+
 def _http_get_bytes(url: str, timeout: float = 15.0) -> bytes:
     _validate_https_url(url)
     request = urllib.request.Request(
@@ -171,7 +186,7 @@ def _http_get_bytes(url: str, timeout: float = 15.0) -> bytes:
         },
     )
     try:
-        with urllib.request.urlopen(request, timeout=timeout) as response:
+        with _urlopen(request, timeout) as response:
             return response.read()
     except urllib.error.HTTPError as exc:
         if exc.code == 404:
@@ -313,7 +328,7 @@ def download_and_verify_asset(
     if stage_callback:
         stage_callback("downloading")
     try:
-        with urllib.request.urlopen(request, timeout=timeout) as response, part.open("wb") as handle:
+        with _urlopen(request, timeout) as response, part.open("wb") as handle:
             content_length = response.headers.get("Content-Length")
             total_bytes = int(content_length) if content_length and content_length.isdigit() else max(0, int(asset.size or 0))
             downloaded = 0
@@ -330,6 +345,12 @@ def download_and_verify_asset(
                     progress_callback(downloaded, total_bytes)
             handle.flush()
             os.fsync(handle.fileno())
+    except UpdateError:
+        try:
+            part.unlink(missing_ok=True)
+        except OSError:
+            pass
+        raise
     except (urllib.error.URLError, TimeoutError, OSError) as exc:
         try:
             part.unlink(missing_ok=True)
@@ -361,8 +382,14 @@ def apply_update(
     frozen: bool | None = None,
     current_executable: Path | None = None,
     relaunch_args: list[str] | None = None,
+    restart_agent_task: bool = False,
 ) -> tuple[bool, str]:
-    """Apply a verified update. Returns (should_exit_now, status_message)."""
+    """Apply a verified update. Returns (should_exit_now, status_message).
+
+    With ``restart_agent_task`` the swap script also restarts the
+    ``TripWireAgent`` sign-in task (if registered) so the background agent runs
+    the new version immediately instead of the old one until next sign-in.
+    """
     is_frozen = is_frozen_executable() if frozen is None else frozen
     suffix = downloaded_file.suffix.casefold()
 
@@ -400,8 +427,15 @@ def apply_update(
             "  if (Test-Path -LiteralPath $backup) { Move-Item -LiteralPath $backup -Destination $target -Force }\n"
             "  throw\n"
             "}\n"
-            "Remove-Item -LiteralPath $backup -Force -ErrorAction SilentlyContinue\n"
+            "for ($i = 0; $i -lt 20 -and (Test-Path -LiteralPath $backup); $i++) {\n"
+            "  Remove-Item -LiteralPath $backup -Force -ErrorAction SilentlyContinue\n"
+            "  if (Test-Path -LiteralPath $backup) { Start-Sleep -Milliseconds 500 }\n"
+            "}\n"
             f"{relaunch_line}\n"
+            + ("if (Get-ScheduledTask -TaskName 'TripWireAgent' -ErrorAction SilentlyContinue) {\n"
+               "  Start-Sleep -Seconds 2\n"
+               "  Start-ScheduledTask -TaskName 'TripWireAgent' -ErrorAction SilentlyContinue\n"
+               "}\n" if restart_agent_task else "")
         )
         script_path.write_text(script_content, encoding="utf-8")
         flags = subprocess.CREATE_NEW_PROCESS_GROUP | subprocess.CREATE_NO_WINDOW

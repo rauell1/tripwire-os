@@ -16,6 +16,7 @@ from pathlib import Path
 from typing import Callable, Iterator
 
 from ..config import StorageSettings, default_state_dir
+from ..core.instance import VAULT_LOCK_NAME, FileLock
 from ..models import TripWireEvent
 from .volume import VolumeStatus, inspect_volume
 
@@ -193,7 +194,39 @@ class VaultStorage:
         self.pending_path = self.state_dir / "pending" / "events.jsonl"
         self._status_provider = status_provider
         self._lock = threading.RLock()
+        self._lock_depth = 0
         self._aggregates_checked = False
+
+    @contextmanager
+    def _exclusive(self, timeout: float = 15.0) -> Iterator[None]:
+        """Serialize vault and local-queue writes across threads *and* processes.
+
+        The agent and the desktop app (test alerts, webcam tests) can write at
+        the same time; without a shared lock their appends to events.jsonl,
+        events.csv and the pending queue could interleave or be lost during a
+        queue flush. If the lock cannot be taken in time the write proceeds
+        anyway, because losing an event is worse than a rare interleave.
+        """
+        with self._lock:
+            if self._lock_depth:
+                self._lock_depth += 1
+                try:
+                    yield
+                finally:
+                    self._lock_depth -= 1
+                return
+            file_lock = FileLock(self.state_dir / VAULT_LOCK_NAME)
+            try:
+                acquired = file_lock.acquire(timeout=timeout)
+            except OSError:
+                acquired = False
+            self._lock_depth = 1
+            try:
+                yield
+            finally:
+                self._lock_depth = 0
+                if acquired:
+                    file_lock.release()
 
     def status(self) -> VolumeStatus:
         """Re-check mount identity at use time; a previously mounted path can vanish."""
@@ -422,7 +455,7 @@ class VaultStorage:
 
     def initialize(self) -> VolumeStatus:
         """Create the evidence layout and a non-secret vault marker."""
-        with self._lock:
+        with self._exclusive():
             status = self.status()
             if not status.available or not status.vault_path:
                 return status
@@ -584,7 +617,7 @@ class VaultStorage:
 
     def record_event(self, event: TripWireEvent) -> tuple[bool, str]:
         """Persist a structured event or enqueue metadata if the disk is absent."""
-        with self._lock:
+        with self._exclusive():
             status = self.status()
             if not status.available or not status.vault_path:
                 try:
