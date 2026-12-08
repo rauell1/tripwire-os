@@ -12,7 +12,7 @@ import threading
 import time
 import tkinter as tk
 import webbrowser
-from datetime import datetime
+from datetime import datetime, timezone
 from importlib import resources
 from pathlib import Path
 from tkinter import filedialog, messagebox, ttk
@@ -40,6 +40,8 @@ from ..hardening.profile import HostProtectionProfile, inspect_host
 from ..models import TripWireEvent
 from ..storage.vault import VaultStorage
 from ..storage.volume import VolumeStatus, candidate_mounts
+from .theme import THEME_CHOICES, LIGHT, Palette, load_ui_settings, resolve_palette, save_ui_settings
+from .widgets import ScrollablePage, draw_nav_icon
 
 EVENT_LABELS: dict[str, str] = {
     "LOGIN_FAILED": "Wrong Password Attempt",
@@ -128,7 +130,10 @@ def friendly_camera_status(status: str | None) -> str:
 def format_event_summary(record: dict[str, Any]) -> str:
     """Build a scannable plain-English summary of an evidence record."""
     event_type = str(record.get("event_type", "UNKNOWN"))
-    timestamp = str(record.get("timestamp", "")).replace("T", " ").replace("Z", " UTC")
+    raw_timestamp = str(record.get("timestamp", ""))
+    utc_text = format_utc_time(raw_timestamp)
+    local_text = format_local_time(raw_timestamp)
+    timestamp = f"{local_text} local time ({utc_text})" if raw_timestamp and local_text != utc_text else utc_text
     username = record.get("username") or "Not reported"
     source = record.get("source") or "Unknown source"
     ip_info = record.get("ip_network_info") or "Local device"
@@ -253,6 +258,259 @@ def protection_next_step_text(profile: HostProtectionProfile, can_enable_bitlock
     return "BitLocker is Windows-only. Verify LUKS full-disk encryption and review the manual UEFI/BIOS boot-protection checklist below."
 
 
+EVIDENCE_FILTER_CODES: tuple[str, ...] = (
+    "LOGIN_FAILED",
+    "EVENT_BURST_SUMMARY",
+    "LOGIN_SUCCEEDED",
+    "SESSION_UNLOCKED",
+    "SESSION_LOCKED",
+    "USB_STORAGE_CONNECTED",
+    "USB_STORAGE_DISCONNECTED",
+    "EXTERNAL_MOUNT_ADDED",
+    "EXTERNAL_MOUNT_REMOVED",
+    "TEST_CAMERA_CAPTURE",
+    "TEST_ALERT",
+)
+
+# Pages that scroll when the window is shorter than their content.
+SCROLLING_PAGES = frozenset({"overview", "rules", "storage"})
+SHORTCUT_PREFIX = "Cmd+" if sys.platform == "darwin" else "Ctrl+"
+# A Basic Multilingual Plane glyph: Tk 8.6 cannot draw emoji reliably.
+PHOTO_MARK = "◉"
+
+_FONTS: dict[str, str] = {"ui": "Segoe UI", "mono": "Consolas"}
+
+
+def init_fonts(root: tk.Misc) -> None:
+    """Choose the UI and monospace font families for this OS."""
+    if sys.platform == "win32":
+        _FONTS.update(ui="Segoe UI", mono="Consolas")
+        return
+    from tkinter import font as tkfont
+
+    try:
+        _FONTS["ui"] = tkfont.nametofont("TkDefaultFont", root=root).actual("family")
+        _FONTS["mono"] = tkfont.nametofont("TkFixedFont", root=root).actual("family")
+    except (tk.TclError, TypeError):
+        pass
+
+
+def F(size: int, weight: str = "normal") -> tuple[str, int, str]:
+    """UI font tuple."""
+    return (_FONTS["ui"], size, weight)
+
+
+def M(size: int) -> tuple[str, int]:
+    """Monospace font tuple."""
+    return (_FONTS["mono"], size)
+
+
+def enable_dpi_awareness() -> None:
+    """Ask Windows to render the app at the display's real resolution.
+
+    Without this, Windows bitmap-stretches Tk windows on scaled displays and
+    text looks blurry. It must run before the first window is created.
+    """
+    if sys.platform != "win32":
+        return
+    try:
+        import ctypes
+
+        try:
+            ctypes.windll.shcore.SetProcessDpiAwareness(2)  # per-monitor aware
+        except (AttributeError, OSError):
+            ctypes.windll.user32.SetProcessDPIAware()
+    except (AttributeError, OSError):
+        pass
+
+
+def _asset_path(name: str) -> Path | None:
+    if getattr(sys, "frozen", False) and hasattr(sys, "_MEIPASS"):
+        bundled = Path(getattr(sys, "_MEIPASS")) / "tripwire" / "assets" / name
+        if bundled.is_file():
+            return bundled
+    try:
+        candidate = Path(str(resources.files("tripwire").joinpath("assets", name)))
+    except Exception:
+        return None
+    return candidate if candidate.is_file() else None
+
+
+def set_window_icon(window: tk.Misc) -> None:
+    """Use the TripWire shield as the window and taskbar icon."""
+    png = _asset_path("tripwire-256.png")
+    if png is not None:
+        try:
+            image = tk.PhotoImage(file=str(png))
+            window.iconphoto(True, image)
+            window._tripwire_icon = image  # type: ignore[attr-defined]  # keep a reference
+        except tk.TclError:
+            pass
+    ico = _asset_path("tripwire.ico")
+    if ico is not None and sys.platform == "win32":
+        try:
+            window.iconbitmap(default=str(ico))
+        except tk.TclError:
+            pass
+
+
+def window_sizes(scale: float, screen_width: int, screen_height: int) -> tuple[int, int, int, int]:
+    """Default and minimum window size, scaled for DPI but never larger than the screen.
+
+    Returns (width, height, min_width, min_height). Small, highly scaled
+    laptop screens would otherwise get a minimum size they cannot show.
+    """
+    usable_width = max(640, screen_width - 40)
+    usable_height = max(480, screen_height - 80)
+    min_width = min(int(round(980 * scale)), usable_width)
+    min_height = min(int(round(660 * scale)), usable_height)
+    width = max(min_width, min(int(round(1180 * scale)), usable_width))
+    height = max(min_height, min(int(round(800 * scale)), usable_height))
+    return width, height, min_width, min_height
+
+
+def format_local_time(timestamp: str | None) -> str:
+    """Show an ISO 8601 UTC timestamp in the computer's local time zone."""
+    if not timestamp:
+        return "-"
+    text = str(timestamp).strip()
+    try:
+        moment = datetime.fromisoformat(text.replace("Z", "+00:00"))
+    except ValueError:
+        return text.replace("T", " ").replace("Z", " UTC")
+    if moment.tzinfo is None:
+        moment = moment.replace(tzinfo=timezone.utc)
+    return moment.astimezone().strftime("%Y-%m-%d %H:%M:%S")
+
+
+def format_utc_time(timestamp: str | None) -> str:
+    """Show an ISO 8601 timestamp as UTC to the second."""
+    text = str(timestamp or "").strip()
+    try:
+        moment = datetime.fromisoformat(text.replace("Z", "+00:00"))
+    except ValueError:
+        return text.replace("T", " ").replace("Z", " UTC")
+    if moment.tzinfo is None:
+        moment = moment.replace(tzinfo=timezone.utc)
+    return moment.astimezone(timezone.utc).strftime("%Y-%m-%d %H:%M:%S UTC")
+
+
+def event_row_tone(record: dict[str, Any]) -> str:
+    """Row highlight for the evidence table: bad, warn, info or empty."""
+    if record.get("risk_flags"):
+        return "bad"
+    event_type = str(record.get("event_type", "")).upper()
+    if event_type in {"LOGIN_FAILED", "EVENT_BURST_SUMMARY"}:
+        return "warn"
+    if event_type in {"TEST_ALERT", "TEST_CAMERA_CAPTURE"}:
+        return "info"
+    return ""
+
+
+def camera_cell(record: dict[str, Any]) -> str:
+    """Camera column text, marked when a photo file was saved."""
+    text = friendly_camera_status(record.get("camera_status"))
+    return f"{PHOTO_MARK} {text}" if record.get("file_path") else text
+
+
+def validate_hhmm(text: str) -> str | None:
+    """Return an error message, or None when ``text`` is a 24-hour HH:MM time."""
+    value = (text or "").strip()
+    if len(value) == 5 and value[2] == ":" and value[:2].isdigit() and value[3:].isdigit():
+        if int(value[:2]) <= 23 and int(value[3:]) <= 59:
+            return None
+    return "Use 24-hour HH:MM, for example 22:00."
+
+
+def validate_int_range(text: str, low: int, high: int) -> str | None:
+    """Return an error message, or None when ``text`` is a whole number in range."""
+    value = (text or "").strip()
+    if not value.isdigit():
+        return f"Enter a whole number from {low} to {high}."
+    if not low <= int(value) <= high:
+        return f"Must be from {low} to {high}."
+    return None
+
+
+RULE_LIMITS: dict[str, tuple[int, int]] = {
+    "capture_cooldown": (0, 86400),
+    "poll_interval": (1, 3600),
+    "burst_window": (0, 86400),
+    "device_index": (0, 10),
+}
+
+
+def rules_form_errors(
+    *,
+    off_start: str,
+    off_end: str,
+    capture_cooldown: str,
+    poll_interval: str,
+    burst_window: str,
+    device_index: str,
+) -> dict[str, str]:
+    """Validate the Rules & Camera form; keys name the fields that are wrong."""
+    errors: dict[str, str] = {}
+    hours_error = validate_hhmm(off_start) or validate_hhmm(off_end)
+    if hours_error:
+        errors["off_hours"] = hours_error
+    for key, value in (("capture_cooldown", capture_cooldown), ("poll_interval", poll_interval),
+                       ("burst_window", burst_window), ("device_index", device_index)):
+        low, high = RULE_LIMITS[key]
+        message = validate_int_range(value, low, high)
+        if message:
+            errors[key] = f"Webcam device number: {message}" if key == "device_index" else message
+    return errors
+
+
+def monitor_choices(system: str) -> list[tuple[str, str, str]]:
+    """Monitors offered on this OS as (config key, title, plain-English description)."""
+    if system == "Windows":
+        return [
+            ("windows_security", "Windows sign-in and unlock events",
+             "Reads the Windows Security log for wrong passwords, sign-ins, locks and unlocks. Needs Event Log "
+             "Readers access, which the auto-start installer can set up for you."),
+            ("windows_usb_storage", "USB storage connections",
+             "Notices when a USB drive is plugged in or removed."),
+        ]
+    if system == "Linux":
+        return [
+            ("linux_auth_log", "Login attempts",
+             "Reads /var/log/auth.log or /var/log/secure, or the systemd journal when those files do not exist, "
+             "for wrong passwords and successful logins."),
+            ("linux_usb_storage", "USB storage devices",
+             "Notices USB drives as soon as they are plugged in, even before they are mounted."),
+            ("linux_external_mounts", "External drive mounts",
+             "Notices when an external drive is mounted or ejected."),
+        ]
+    return [
+        ("linux_external_mounts", "External drive mounts",
+         "Notices when an external drive is mounted or ejected. macOS does not let TripWire read login attempts."),
+    ]
+
+
+def autostart_hint(system: str) -> str:
+    """How to start the agent at sign-in on systems without the Windows helper."""
+    if system == "Darwin":
+        return ("Auto-start at sign-in is built in on Windows only. On macOS, add a Login Item or launchd agent "
+                "that runs tripwire-agent.")
+    return ("Auto-start at sign-in is built in on Windows only. On Linux, add tripwire-agent to your desktop's "
+            "startup applications or run it as a systemd user service.")
+
+
+def recent_activity_rows(records: list[dict[str, Any]], limit: int = 6) -> list[tuple[str, tuple[str, str, str], str]]:
+    """Newest records for the Overview list as (id, column values, row tone)."""
+    rows = []
+    for index, record in enumerate(records[:limit]):
+        rows.append((
+            str(record.get("event_id") or f"recent-{index}"),
+            (format_local_time(record.get("timestamp")), friendly_event_name(str(record.get("event_type", ""))),
+             friendly_risk_flags(record.get("risk_flags")) if record.get("risk_flags") else "-"),
+            event_row_tone(record),
+        ))
+    return rows
+
+
 class UpdateProgressDialog:
     """Dedicated modal installer dialog with live progress bar, transfer speed, and SHA-256 verification."""
 
@@ -262,7 +520,11 @@ class UpdateProgressDialog:
         release: UpdateCheckResult,
         asset: ReleaseAsset,
         on_restart: Callable[[], None],
+        palette: Palette = LIGHT,
+        scale: float = 1.0,
     ) -> None:
+        p = self.p = palette
+        self.width, self.height = int(560 * scale), int(380 * scale)
         self.parent = parent
         self.release = release
         self.asset = asset
@@ -275,36 +537,37 @@ class UpdateProgressDialog:
 
         self.win = tk.Toplevel(parent)
         self.win.title(f"Updating TripWire OS to {release.tag_name}")
-        self.win.geometry("540x360")
+        self.win.geometry(f"{self.width}x{self.height}")
         self.win.resizable(False, False)
-        self.win.configure(bg="#ffffff")
+        self.win.configure(bg=p.surface)
+        set_window_icon(self.win)
         self.win.transient(parent)
         self.win.grab_set()
         self.win.protocol("WM_DELETE_WINDOW", self._on_close_attempt)
         self._center_on_parent()
 
-        header = tk.Frame(self.win, bg="#0f172a", padx=20, pady=16)
+        header = tk.Frame(self.win, bg=p.sidebar_bg, padx=20, pady=16)
         header.pack(fill="x")
         tk.Label(
             header,
             text=f"Updating TripWire OS to {release.tag_name}",
-            bg="#0f172a",
-            fg="#ffffff",
-            font=("Segoe UI", 13, "bold"),
+            bg=p.sidebar_bg,
+            fg=p.sidebar_text_active,
+            font=F(13, "bold"),
         ).pack(anchor="w")
         size_hint = f" ({format_bytes_human(asset.size)})" if asset.size else ""
         tk.Label(
             header,
             text=f"{asset.name}{size_hint}",
-            bg="#0f172a",
-            fg="#94a3b8",
-            font=("Segoe UI", 9),
+            bg=p.sidebar_bg,
+            fg=p.sidebar_text,
+            font=F(9),
         ).pack(anchor="w", pady=(2, 0))
 
-        body = tk.Frame(self.win, bg="#ffffff", padx=22, pady=18)
+        body = tk.Frame(self.win, bg=p.surface, padx=22, pady=18)
         body.pack(fill="both", expand=True)
 
-        steps_row = tk.Frame(body, bg="#ffffff")
+        steps_row = tk.Frame(body, bg=p.surface)
         steps_row.pack(fill="x", pady=(0, 16))
         self._step_labels: dict[str, tk.Label] = {}
         for idx, (key, title) in enumerate([
@@ -315,9 +578,9 @@ class UpdateProgressDialog:
             lbl = tk.Label(
                 steps_row,
                 text=title,
-                bg="#f1f5f9",
-                fg="#64748b",
-                font=("Segoe UI", 9, "bold"),
+                bg=p.surface_alt,
+                fg=p.text_subtle,
+                font=F(9, "bold"),
                 padx=10,
                 pady=6,
             )
@@ -328,31 +591,31 @@ class UpdateProgressDialog:
         tk.Label(
             body,
             textvariable=self.status_var,
-            bg="#ffffff",
-            fg="#0f172a",
-            font=("Segoe UI", 10, "bold"),
+            bg=p.surface,
+            fg=p.text,
+            font=F(10, "bold"),
             anchor="w",
         ).pack(fill="x", pady=(0, 8))
 
         self.progress = ttk.Progressbar(body, mode="determinate", maximum=100.0, value=0.0, style="Update.Horizontal.TProgressbar")
         self.progress.pack(fill="x", pady=(0, 8))
 
-        metrics = tk.Frame(body, bg="#ffffff")
+        metrics = tk.Frame(body, bg=p.surface)
         metrics.pack(fill="x", pady=(0, 14))
         self.bytes_var = tk.StringVar(value="Preparing download...")
         self.speed_var = tk.StringVar(value="")
-        tk.Label(metrics, textvariable=self.bytes_var, bg="#ffffff", fg="#475569", font=("Segoe UI", 9)).pack(side="left")
-        tk.Label(metrics, textvariable=self.speed_var, bg="#ffffff", fg="#0369a1", font=("Segoe UI", 9, "bold")).pack(side="right")
+        tk.Label(metrics, textvariable=self.bytes_var, bg=p.surface, fg=p.text_muted, font=F(9)).pack(side="left")
+        tk.Label(metrics, textvariable=self.speed_var, bg=p.surface, fg=p.info, font=F(9, "bold")).pack(side="right")
 
-        sha_box = tk.Frame(body, bg="#f8fafc", highlightbackground="#e2e8f0", highlightthickness=1, padx=12, pady=10)
+        sha_box = tk.Frame(body, bg=p.surface_alt, highlightbackground=p.border, highlightthickness=1, padx=12, pady=10)
         sha_box.pack(fill="x", pady=(0, 16))
         self.sha_status_var = tk.StringVar(value="SHA-256 Checksum: Waiting for download...")
         self.sha_status_lbl = tk.Label(
             sha_box,
             textvariable=self.sha_status_var,
-            bg="#f8fafc",
-            fg="#475569",
-            font=("Segoe UI", 9, "bold"),
+            bg=p.surface_alt,
+            fg=p.text_muted,
+            font=F(9, "bold"),
             anchor="w",
         )
         self.sha_status_lbl.pack(fill="x")
@@ -360,22 +623,22 @@ class UpdateProgressDialog:
         tk.Label(
             sha_box,
             text=short_sha,
-            bg="#f8fafc",
-            fg="#64748b",
-            font=("Consolas", 8),
+            bg=p.surface_alt,
+            fg=p.text_subtle,
+            font=M(8),
             anchor="w",
         ).pack(fill="x", pady=(2, 0))
 
-        footer = tk.Frame(body, bg="#ffffff")
+        footer = tk.Frame(body, bg=p.surface)
         footer.pack(fill="x", side="bottom")
         self.action_button = ttk.Button(footer, text="Downloading...", state="disabled")
         self.action_button.pack(side="right")
 
     def _center_on_parent(self) -> None:
         self.win.update_idletasks()
-        px = self.parent.winfo_rootx() + (self.parent.winfo_width() - 540) // 2
-        py = self.parent.winfo_rooty() + (self.parent.winfo_height() - 360) // 2
-        self.win.geometry(f"540x360+{max(40, px)}+{max(40, py)}")
+        px = self.parent.winfo_rootx() + (self.parent.winfo_width() - self.width) // 2
+        py = self.parent.winfo_rooty() + (self.parent.winfo_height() - self.height) // 2
+        self.win.geometry(f"{self.width}x{self.height}+{max(40, px)}+{max(40, py)}")
 
     def _on_close_attempt(self) -> None:
         if self._finished:
@@ -386,13 +649,13 @@ class UpdateProgressDialog:
         if not lbl:
             return
         if state == "active":
-            lbl.configure(bg="#e0f2fe", fg="#0369a1")
+            lbl.configure(bg=self.p.info_bg, fg=self.p.info)
         elif state == "done":
-            lbl.configure(bg="#dcfce7", fg="#166534")
+            lbl.configure(bg=self.p.ok_bg, fg=self.p.ok)
         elif state == "error":
-            lbl.configure(bg="#fee2e2", fg="#b91c1c")
+            lbl.configure(bg=self.p.bad_bg, fg=self.p.bad)
         else:
-            lbl.configure(bg="#f1f5f9", fg="#64748b")
+            lbl.configure(bg=self.p.surface_alt, fg=self.p.text_subtle)
 
     def set_stage(self, stage: str) -> None:
         if not self.win.winfo_exists():
@@ -406,13 +669,13 @@ class UpdateProgressDialog:
             self.progress.configure(value=100.0)
             self.status_var.set("Verifying SHA-256 cryptographic checksum...")
             self.sha_status_var.set("SHA-256 Checksum: Verifying file integrity...")
-            self.sha_status_lbl.configure(fg="#0369a1")
+            self.sha_status_lbl.configure(fg=self.p.info)
         elif stage == "verified":
             self._set_step("verify", "done")
             self._set_step("apply", "active")
             self.status_var.set("SHA-256 verified! Staging update...")
             self.sha_status_var.set("SHA-256 Checksum: Verified (exact match)")
-            self.sha_status_lbl.configure(fg="#15803d")
+            self.sha_status_lbl.configure(fg=self.p.ok)
 
     def update_progress(self, downloaded: int, total: int) -> None:
         now = time.monotonic()
@@ -483,19 +746,12 @@ class UpdateProgressDialog:
         self.status_var.set("Update could not be completed")
         self.bytes_var.set(error[:120] + ("..." if len(error) > 120 else ""))
         self.sha_status_var.set("SHA-256 Checksum: Update halted safely")
-        self.sha_status_lbl.configure(fg="#b91c1c")
+        self.sha_status_lbl.configure(fg=self.p.bad)
         self.action_button.configure(text="Close", state="normal", command=self.win.destroy)
 
 
 class TripWireApp:
-    """Modern Desktop UI with sidebar navigation and professional SHA-256 update flow."""
-
-    TONE_COLORS: dict[str, str] = {
-        "ok": "#15803d",
-        "warn": "#b45309",
-        "bad": "#b91c1c",
-        "neutral": "#0f172a",
-    }
+    """Desktop control center with sidebar navigation, light and dark themes, and verified updates."""
 
     def __init__(self, root: tk.Tk, config_path: str | Path | None = None) -> None:
         self.root = root
@@ -511,173 +767,394 @@ class TripWireApp:
         self._preview_image = None
         self._latest_update: UpdateCheckResult | None = None
         self._update_busy = False
-        self._candidate_items: list[dict[str, Any]] = []
+        self._candidate_items: list[dict[str, str]] = []
         self._pages: dict[str, ttk.Frame] = {}
-        self._nav_buttons: dict[str, tuple[tk.Frame, tk.Frame, tk.Label]] = {}
+        self._nav_buttons: dict[str, tuple[tk.Frame, tk.Frame, tk.Canvas, tk.Label]] = {}
         self._current_page = "overview"
         # Results of the last background refresh; the UI thread never blocks on
         # disk, findmnt/diskutil or PowerShell calls during periodic refreshes.
         self._last_status: VolumeStatus = VolumeStatus(False, None, None, reason="Checking vault...")
         self._last_records: list[dict[str, Any]] = []
+        self._records_loaded = False
         self._agent_lock_held = False
         self._agent_heartbeat: dict[str, Any] | None = None
+        self._last_exit_code: int | None = None
         self._refresh_busy = False
         self._refresh_again = False
         self._select_after_refresh: str | None = None
         self._protection_busy = False
         self._stop_deadline: float | None = None
+        self._rules_snapshot: tuple = ()
+        self._rules_saved_message = ""
+        self._advanced_storage_open = False
+
+        init_fonts(root)
+        self.scale = max(1.0, float(root.winfo_fpixels("1i")) / 96.0)
+        self.ui_settings = load_ui_settings(self.state_dir)
+        self.p: Palette = resolve_palette(self.ui_settings["theme"])
 
         self.root.title(f"TripWire OS v{__version__}")
-        self.root.geometry("1160x790")
-        self.root.minsize(960, 660)
+        width, height, min_width, min_height = window_sizes(
+            self.scale, self.root.winfo_screenwidth(), self.root.winfo_screenheight())
+        self.root.geometry(f"{width}x{height}")
+        self.root.minsize(min_width, min_height)
+        set_window_icon(self.root)
         self._configure_style()
         self._build_shell()
+        self._bind_shortcuts()
         self._show_page("overview")
         self._refresh_all()
         self.root.after(1800, self._silent_update_check)
         self.root.after(5000, self._periodic_refresh)
         self.root.protocol("WM_DELETE_WINDOW", self._on_close)
 
+    # ------------------------------------------------------------------
+    # Theme and layout helpers
+    # ------------------------------------------------------------------
+
+    def px(self, value: float) -> int:
+        """Scale a design size in pixels for the current display DPI."""
+        return int(round(value * self.scale))
+
     def _configure_style(self) -> None:
+        p = self.p
         style = ttk.Style(self.root)
         try:
             style.theme_use("clam")
         except tk.TclError:
             pass
-        self.root.configure(bg="#f8fafc")
-        style.configure("TFrame", background="#f8fafc")
-        style.configure("Card.TFrame", background="#ffffff", relief="solid", borderwidth=1)
-        style.configure("TLabel", background="#f8fafc", foreground="#0f172a", font=("Segoe UI", 10))
-        style.configure("Sub.TLabel", foreground="#475569", font=("Segoe UI", 9))
-        style.configure("CardTitle.TLabel", background="#ffffff", foreground="#64748b", font=("Segoe UI", 8, "bold"))
-        style.configure("CardValue.TLabel", background="#ffffff", foreground="#0f172a", font=("Segoe UI", 12, "bold"))
-        style.configure("TButton", padding=(11, 6), font=("Segoe UI", 9))
-        style.configure("Accent.TButton", background="#0284c7", foreground="#ffffff", font=("Segoe UI", 9, "bold"))
-        style.map("Accent.TButton", background=[("active", "#0369a1"), ("disabled", "#cbd5e1")])
-        style.configure("UpdatePill.TButton", background="#15803d", foreground="#ffffff", font=("Segoe UI", 9, "bold"))
-        style.map("UpdatePill.TButton", background=[("active", "#166534")])
-        style.configure("Update.Horizontal.TProgressbar", troughcolor="#e2e8f0", background="#0284c7", thickness=14)
-        style.configure("Treeview", rowheight=28, font=("Segoe UI", 9), background="#ffffff", fieldbackground="#ffffff")
-        style.configure("Treeview.Heading", font=("Segoe UI", 9, "bold"), background="#f1f5f9", foreground="#334155")
-        style.configure("TLabelframe", background="#f8fafc", borderwidth=1, relief="solid")
-        style.configure("TLabelframe.Label", background="#f8fafc", font=("Segoe UI", 10, "bold"), foreground="#0f172a")
+        self.root.configure(bg=p.bg)
+        self.root.option_add("*TCombobox*Listbox.background", p.input_bg)
+        self.root.option_add("*TCombobox*Listbox.foreground", p.text)
+        self.root.option_add("*TCombobox*Listbox.selectBackground", p.select_bg)
+        self.root.option_add("*TCombobox*Listbox.selectForeground", p.select_text)
+        self.root.option_add("*TCombobox*Listbox.font", F(10))
+
+        style.configure(".", background=p.surface, foreground=p.text, font=F(10), bordercolor=p.border_strong,
+                        lightcolor=p.surface, darkcolor=p.surface, troughcolor=p.surface_alt, focuscolor=p.accent,
+                        selectbackground=p.select_bg, selectforeground=p.select_text, insertcolor=p.text)
+        style.configure("TFrame", background=p.surface)
+        style.configure("Page.TFrame", background=p.bg)
+        style.configure("TLabel", background=p.surface, foreground=p.text, font=F(10))
+        style.configure("Sub.TLabel", background=p.surface, foreground=p.text_muted, font=F(9))
+        style.configure("Hint.TLabel", background=p.surface, foreground=p.text_subtle, font=F(9))
+        style.configure("Error.TLabel", background=p.surface, foreground=p.bad, font=F(9))
+        style.configure("Strong.TLabel", background=p.surface, foreground=p.text, font=F(10, "bold"))
+        style.configure("Page.TLabel", background=p.bg, foreground=p.text, font=F(10))
+        style.configure("PageSub.TLabel", background=p.bg, foreground=p.text_muted, font=F(9))
+
+        for name, bg in (("TCheckbutton", p.surface), ("Page.TCheckbutton", p.bg)):
+            style.configure(name, background=bg, foreground=p.text, font=F(10), indicatorbackground=p.input_bg,
+                            indicatorforeground=p.accent, indicatorrelief="flat", focusthickness=1,
+                            indicatorsize=self.px(13), indicatormargin=(0, 0, self.px(8), 0),
+                            upperbordercolor=p.border_strong, lowerbordercolor=p.border_strong)
+            style.map(name, background=[("active", bg), ("disabled", bg)],
+                      foreground=[("disabled", p.disabled_text)],
+                      indicatorbackground=[("selected", p.input_bg), ("active", p.input_bg)])
+
+        button_common = {"padding": (self.px(12), self.px(6)), "font": F(9), "relief": "solid", "borderwidth": 1,
+                         "focusthickness": 1, "focuscolor": p.accent}
+        style.configure("TButton", background=p.button_bg, foreground=p.text, bordercolor=p.border_strong,
+                        lightcolor=p.button_bg, darkcolor=p.button_bg, **button_common)
+        style.map("TButton",
+                  background=[("disabled", p.disabled_bg), ("pressed", p.button_hover), ("active", p.button_hover)],
+                  lightcolor=[("active", p.button_hover)], darkcolor=[("active", p.button_hover)],
+                  foreground=[("disabled", p.disabled_text)], bordercolor=[("focus", p.accent)])
+        style.configure("Accent.TButton", background=p.accent, foreground=p.accent_text, bordercolor=p.accent,
+                        lightcolor=p.accent, darkcolor=p.accent, **{**button_common, "font": F(9, "bold")})
+        style.map("Accent.TButton",
+                  background=[("disabled", p.disabled_bg), ("pressed", p.accent_hover), ("active", p.accent_hover)],
+                  lightcolor=[("active", p.accent_hover)], darkcolor=[("active", p.accent_hover)],
+                  foreground=[("disabled", p.disabled_text)], bordercolor=[("disabled", p.disabled_bg)])
+        style.configure("UpdatePill.TButton", background=p.ok, foreground=p.surface if p.name == "dark" else "#ffffff",
+                        bordercolor=p.ok, lightcolor=p.ok, darkcolor=p.ok, **{**button_common, "font": F(9, "bold")})
+        style.map("UpdatePill.TButton", background=[("active", p.ok)])
+        style.configure("Link.TButton", background=p.surface, foreground=p.link, bordercolor=p.surface,
+                        lightcolor=p.surface, darkcolor=p.surface,
+                        **{**button_common, "relief": "flat", "padding": (self.px(4), self.px(2)), "font": F(9, "bold")})
+        style.map("Link.TButton", background=[("active", p.surface_alt)], bordercolor=[("focus", p.accent)])
+
+        for name, bg in (("TEntry", p.input_bg), ("Invalid.TEntry", p.bad_bg)):
+            style.configure(name, fieldbackground=bg, foreground=p.text, bordercolor=p.border_strong if bg == p.input_bg else p.bad,
+                            lightcolor=bg, darkcolor=bg, insertcolor=p.text, padding=self.px(4))
+            style.map(name, bordercolor=[("focus", p.accent if bg == p.input_bg else p.bad)],
+                      fieldbackground=[("disabled", p.disabled_bg)])
+        for name, bg in (("TSpinbox", p.input_bg), ("Invalid.TSpinbox", p.bad_bg)):
+            style.configure(name, fieldbackground=bg, foreground=p.text, background=p.button_bg, arrowcolor=p.text_muted,
+                            bordercolor=p.border_strong if bg == p.input_bg else p.bad, lightcolor=bg, darkcolor=bg,
+                            insertcolor=p.text, padding=self.px(3))
+        style.configure("TCombobox", fieldbackground=p.input_bg, foreground=p.text, background=p.button_bg,
+                        arrowcolor=p.text_muted, bordercolor=p.border_strong, lightcolor=p.input_bg, darkcolor=p.input_bg,
+                        padding=self.px(4))
+        style.map("TCombobox", fieldbackground=[("readonly", p.input_bg)], foreground=[("readonly", p.text)],
+                  selectbackground=[("readonly", p.input_bg)], selectforeground=[("readonly", p.text)],
+                  bordercolor=[("focus", p.accent)], background=[("active", p.button_hover)])
+
+        style.configure("Update.Horizontal.TProgressbar", troughcolor=p.surface_alt, background=p.accent,
+                        bordercolor=p.border, lightcolor=p.accent, darkcolor=p.accent, thickness=self.px(14))
+        style.configure("Treeview", rowheight=self.px(28), font=F(9), background=p.surface, foreground=p.text,
+                        fieldbackground=p.surface, bordercolor=p.border, lightcolor=p.surface, darkcolor=p.surface)
+        style.map("Treeview", background=[("selected", p.select_bg)], foreground=[("selected", p.select_text)])
+        style.configure("Treeview.Heading", font=F(9, "bold"), background=p.surface_alt, foreground=p.text_muted,
+                        bordercolor=p.border, lightcolor=p.surface_alt, darkcolor=p.surface_alt, relief="flat",
+                        padding=(self.px(6), self.px(5)))
+        style.map("Treeview.Heading", background=[("active", p.button_hover)])
+        style.configure("Vertical.TScrollbar", background=p.button_bg, troughcolor=p.surface_alt, bordercolor=p.surface_alt,
+                        arrowcolor=p.text_muted, lightcolor=p.button_bg, darkcolor=p.button_bg)
+        style.map("Vertical.TScrollbar", background=[("active", p.button_hover)])
+
+    def _text_widget(self, parent: tk.Misc, *, height: int, mono: bool = False) -> tk.Text:
+        p = self.p
+        return tk.Text(
+            parent, wrap="word", height=height, state="disabled", font=M(9) if mono else F(9),
+            relief="flat", bg=p.input_bg, fg=p.text, insertbackground=p.text, selectbackground=p.select_bg,
+            selectforeground=p.select_text, highlightthickness=1, highlightbackground=p.border,
+            highlightcolor=p.border, padx=self.px(10), pady=self.px(8), borderwidth=0,
+        )
+
+    @staticmethod
+    def _set_text(widget: tk.Text, text: str, *, muted: bool = False, color: str | None = None) -> None:
+        widget.configure(state="normal")
+        widget.delete("1.0", "end")
+        widget.insert("1.0", text, ("muted",) if muted else ())
+        if color:
+            widget.tag_configure("muted", foreground=color)
+        widget.configure(state="disabled")
+
+    def _section(
+        self,
+        parent: tk.Misc,
+        title: str,
+        subtitle: str | None = None,
+        *,
+        expand: bool = False,
+        pady: tuple[int, int] = (0, 12),
+        pack: bool = True,
+    ) -> tuple[ttk.Frame, tk.Frame]:
+        """A card-style section: bordered surface with a title row and a body frame."""
+        p = self.p
+        outer = tk.Frame(parent, bg=p.surface, highlightthickness=1, highlightbackground=p.border, highlightcolor=p.border)
+        if pack:
+            outer.pack(fill="both" if expand else "x", expand=expand, pady=pady)
+        header = tk.Frame(outer, bg=p.surface)
+        header.pack(fill="x", padx=self.px(16), pady=(self.px(12), 0))
+        tk.Label(header, text=title, bg=p.surface, fg=p.text, font=F(11, "bold")).pack(side="left")
+        if subtitle:
+            tk.Label(header, text=subtitle, bg=p.surface, fg=p.text_subtle, font=F(9)).pack(side="left", padx=(self.px(8), 0), pady=(self.px(2), 0))
+        body = ttk.Frame(outer, padding=(self.px(16), self.px(8), self.px(16), self.px(14)))
+        body.pack(fill="both", expand=True)
+        body.outer = outer  # type: ignore[attr-defined]
+        body.header = header  # type: ignore[attr-defined]
+        return body, header
+
+    def _card(self, parent: tk.Misc, title: str, value_var: tk.StringVar) -> tuple[tk.Frame, tk.Label]:
+        """A status card with a coloured top strip that follows the value's tone."""
+        p = self.p
+        card = tk.Frame(parent, bg=p.surface, highlightthickness=1, highlightbackground=p.border, highlightcolor=p.border)
+        strip = tk.Frame(card, bg=p.border_strong, height=self.px(3))
+        strip.pack(fill="x")
+        inner = tk.Frame(card, bg=p.surface, padx=self.px(14), pady=self.px(12))
+        inner.pack(fill="both", expand=True)
+        tk.Label(inner, text=title.upper(), bg=p.surface, fg=p.text_subtle, font=F(8, "bold")).pack(anchor="w")
+        value_label = tk.Label(inner, textvariable=value_var, bg=p.surface, fg=p.text, font=F(13, "bold"),
+                               wraplength=self.px(220), justify="left", anchor="w")
+        value_label.pack(anchor="w", fill="x", pady=(self.px(6), 0))
+        inner.bind("<Configure>", lambda e, lbl=value_label: lbl.configure(wraplength=max(self.px(80), e.width - self.px(28))))
+        value_label.strip = strip  # type: ignore[attr-defined]
+        return card, value_label
+
+    def _card_row(self, parent: tk.Misc, cards: list[tk.Frame]) -> None:
+        for index, card in enumerate(cards):
+            card.grid(row=0, column=index, sticky="nsew", padx=(0 if index == 0 else self.px(6), 0 if index == len(cards) - 1 else self.px(6)))
+            parent.grid_columnconfigure(index, weight=1, uniform="cards")
+
+    def _set_card_tone(self, label: tk.Label, tone: str) -> None:
+        label.configure(foreground=self.p.tone(tone))
+        strip = getattr(label, "strip", None)
+        if strip is not None:
+            strip.configure(bg=self.p.tone(tone) if tone in {"ok", "warn", "bad", "info"} else self.p.border_strong)
+
+    def _set_badge(self, key: str, done: bool) -> None:
+        badge = self._step_badges.get(key)
+        if not badge:
+            return
+        tone = "ok" if done else "warn"
+        badge.configure(text="DONE" if done else "TO DO", bg=self.p.tone_bg(tone), fg=self.p.tone(tone))
+
+    def _set_top_status(self, text: str, tone: str = "info") -> None:
+        self.top_status.set(text)
+        if hasattr(self, "top_status_lbl"):
+            self.top_status_lbl.configure(bg=self.p.tone_bg(tone), fg=self.p.tone(tone))
+
+    def _set_dot(self, key: str, text: str, tone: str) -> None:
+        canvas, item, var = self._sidebar_dots[key]
+        canvas.itemconfigure(item, fill=self.p.tone(tone), outline=self.p.tone(tone))
+        var.set(text)
+
+    def _set_theme(self, choice: str) -> None:
+        if choice not in THEME_CHOICES or self._update_busy:
+            return
+        if self._rules_dirty() and not messagebox.askyesno(
+            "Unsaved changes",
+            "Changing the theme reloads the window and discards unsaved changes on Rules & Camera. Continue?",
+            parent=self.root,
+        ):
+            return
+        self.ui_settings["theme"] = choice
+        try:
+            save_ui_settings(self.state_dir, self.ui_settings)
+        except OSError:
+            pass
+        self.p = resolve_palette(choice)
+        self._rebuild_ui()
+
+    def _cycle_theme(self) -> None:
+        current = self.ui_settings.get("theme", "system")
+        index = THEME_CHOICES.index(current) if current in THEME_CHOICES else 0
+        self._set_theme(THEME_CHOICES[(index + 1) % len(THEME_CHOICES)])
+
+    def _rebuild_ui(self) -> None:
+        """Rebuild every widget with the current palette, keeping the app's state."""
+        page = self._current_page
+        self.shell.destroy()
+        self._pages = {}
+        self._nav_buttons = {}
+        self._configure_style()
+        self._build_shell()
+        self._show_page(page)
+        self._refresh_storage()
+        self._refresh_agent_status()
+        self._render_events()
+        if self.profile is not None:
+            self._render_protection(self.profile, None)
+        if self._latest_update is not None:
+            self._on_update_check_done(self._latest_update, None, silent=True)
+        self._update_overview()
+
+    # ------------------------------------------------------------------
+    # Shell: sidebar, header and page stack
+    # ------------------------------------------------------------------
 
     def _build_shell(self) -> None:
-        shell = tk.Frame(self.root, bg="#f8fafc")
-        shell.pack(fill="both", expand=True)
+        p = self.p
+        self.shell = tk.Frame(self.root, bg=p.bg)
+        self.shell.pack(fill="both", expand=True)
 
-        # Left dark navigation sidebar
-        sidebar = tk.Frame(shell, bg="#0f172a", width=224)
+        sidebar = tk.Frame(self.shell, bg=p.sidebar_bg, width=self.px(228))
         sidebar.pack(side="left", fill="y")
         sidebar.pack_propagate(False)
 
-        brand_box = tk.Frame(sidebar, bg="#0f172a", padx=18, pady=20)
+        brand_box = tk.Frame(sidebar, bg=p.sidebar_bg, padx=self.px(18), pady=self.px(20))
         brand_box.pack(fill="x")
-        badge = tk.Canvas(brand_box, width=34, height=34, bg="#0f172a", highlightthickness=0)
-        badge.create_polygon(17, 2, 31, 7, 29, 22, 17, 32, 5, 22, 3, 7, fill="#0284c7", outline="#38bdf8", width=1)
-        badge.create_text(17, 17, text="TW", fill="#ffffff", font=("Segoe UI", 9, "bold"))
-        badge.pack(side="left", padx=(0, 10))
-
-        brand_text = tk.Frame(brand_box, bg="#0f172a")
+        b = self.px(34)
+        badge = tk.Canvas(brand_box, width=b, height=b, bg=p.sidebar_bg, highlightthickness=0)
+        k = b / 34
+        # Same shield as the app icon (scripts/make_icon.py): a trip wire and a tick.
+        badge.create_polygon(17 * k, 1.5 * k, 31.5 * k, 6.5 * k, 29.5 * k, 22 * k, 17 * k, 32.5 * k, 4.5 * k, 22 * k,
+                             2.5 * k, 6.5 * k, fill="#0284c7", outline=p.sidebar_accent, width=max(1, round(k)))
+        wire = max(2, round(2 * k))
+        badge.create_line(7.5 * k, 14.5 * k, 26.5 * k, 14.5 * k, fill="#ffffff", width=wire)
+        for x in (7.5, 26.5):
+            badge.create_oval((x - 1.9) * k, 12.6 * k, (x + 1.9) * k, 16.4 * k, fill="#ffffff", outline="#ffffff")
+        badge.create_line(12 * k, 20.5 * k, 15.8 * k, 24.2 * k, 22.5 * k, 17.5 * k, fill="#ffffff", width=wire,
+                          capstyle="round", joinstyle="round")
+        badge.pack(side="left", padx=(0, self.px(10)))
+        brand_text = tk.Frame(brand_box, bg=p.sidebar_bg)
         brand_text.pack(side="left", fill="x")
-        tk.Label(brand_text, text="TripWire OS", bg="#0f172a", fg="#ffffff", font=("Segoe UI", 13, "bold")).pack(anchor="w")
-        tk.Label(brand_text, text=f"v{__version__}", bg="#0f172a", fg="#38bdf8", font=("Segoe UI", 8, "bold")).pack(anchor="w")
+        tk.Label(brand_text, text="TripWire OS", bg=p.sidebar_bg, fg=p.sidebar_text_active, font=F(13, "bold")).pack(anchor="w")
+        tk.Label(brand_text, text=f"v{__version__}", bg=p.sidebar_bg, fg=p.sidebar_accent, font=F(8, "bold")).pack(anchor="w")
 
-        tk.Frame(sidebar, bg="#1e293b", height=1).pack(fill="x", padx=14, pady=(0, 12))
+        tk.Frame(sidebar, bg=p.sidebar_hover, height=1).pack(fill="x", padx=self.px(14), pady=(0, self.px(12)))
 
-        nav_container = tk.Frame(sidebar, bg="#0f172a")
+        nav_container = tk.Frame(sidebar, bg=p.sidebar_bg)
         nav_container.pack(fill="both", expand=True)
-
-        for key, title, _subtitle in NAV_PAGES:
-            row = tk.Frame(nav_container, bg="#0f172a", cursor="hand2")
-            row.pack(fill="x", padx=10, pady=2)
-            accent = tk.Frame(row, bg="#0f172a", width=4)
+        icon_size = self.px(18)
+        for index, (key, title, _subtitle) in enumerate(NAV_PAGES, start=1):
+            row = tk.Frame(nav_container, bg=p.sidebar_bg, cursor="hand2")
+            row.pack(fill="x", padx=self.px(10), pady=self.px(2))
+            accent = tk.Frame(row, bg=p.sidebar_bg, width=self.px(4))
             accent.pack(side="left", fill="y")
-            lbl = tk.Label(
-                row,
-                text=title,
-                bg="#0f172a",
-                fg="#cbd5e1",
-                font=("Segoe UI", 10),
-                anchor="w",
-                padx=12,
-                pady=10,
-                cursor="hand2",
-            )
+            icon = tk.Canvas(row, width=icon_size, height=icon_size, bg=p.sidebar_bg, highlightthickness=0, cursor="hand2")
+            icon.pack(side="left", padx=(self.px(12), 0))
+            draw_nav_icon(icon, key, p.sidebar_text, icon_size)
+            lbl = tk.Label(row, text=title, bg=p.sidebar_bg, fg=p.sidebar_text, font=F(10), anchor="w",
+                           padx=self.px(10), pady=self.px(10), cursor="hand2")
             lbl.pack(side="left", fill="x", expand=True)
-            for widget in (row, accent, lbl):
+            hint = tk.Label(row, text=f"{SHORTCUT_PREFIX}{index}", bg=p.sidebar_bg, fg=p.text_subtle, font=F(8))
+            hint.pack(side="right", padx=(0, self.px(8)))
+            for widget in (row, accent, icon, lbl, hint):
                 widget.bind("<Button-1>", lambda _e, page_key=key: self._show_page(page_key))
                 widget.bind("<Enter>", lambda _e, page_key=key: self._on_nav_hover(page_key, True))
                 widget.bind("<Leave>", lambda _e, page_key=key: self._on_nav_hover(page_key, False))
-            self._nav_buttons[key] = (row, accent, lbl)
+            self._nav_buttons[key] = (row, accent, icon, lbl)
+            row.hint = hint  # type: ignore[attr-defined]
 
-        sidebar_footer = tk.Frame(sidebar, bg="#1e293b", padx=14, pady=12)
-        sidebar_footer.pack(fill="x", side="bottom")
-        self.sidebar_status_var = tk.StringVar(value="Checking system...")
-        tk.Label(
-            sidebar_footer,
-            textvariable=self.sidebar_status_var,
-            bg="#1e293b",
-            fg="#e2e8f0",
-            font=("Segoe UI", 8),
-            wraplength=190,
-            justify="left",
-            anchor="w",
-        ).pack(fill="x")
-        hub_link = tk.Label(
-            sidebar_footer,
-            text="Open Releases Hub ->",
-            bg="#1e293b",
-            fg="#38bdf8",
-            font=("Segoe UI", 8, "bold"),
-            cursor="hand2",
-            anchor="w",
-        )
-        hub_link.pack(fill="x", pady=(6, 0))
+        footer = tk.Frame(sidebar, bg=p.sidebar_footer, padx=self.px(14), pady=self.px(12))
+        footer.pack(fill="x", side="bottom")
+        self._sidebar_dots: dict[str, tuple[tk.Canvas, int, tk.StringVar]] = {}
+        for key, initial in (("agent", "Checking agent..."), ("vault", "Checking vault...")):
+            line = tk.Frame(footer, bg=p.sidebar_footer)
+            line.pack(fill="x", pady=(0, self.px(3)))
+            d = self.px(8)
+            dot = tk.Canvas(line, width=d + 2, height=d + 2, bg=p.sidebar_footer, highlightthickness=0)
+            item = dot.create_oval(1, 1, d + 1, d + 1, fill=p.text_subtle, outline=p.text_subtle)
+            dot.pack(side="left", padx=(0, self.px(8)))
+            var = tk.StringVar(value=initial)
+            tk.Label(line, textvariable=var, bg=p.sidebar_footer, fg=p.sidebar_text, font=F(9), anchor="w").pack(side="left", fill="x")
+            self._sidebar_dots[key] = (dot, item, var)
+        self.sidebar_status_var = tk.StringVar(value="")  # kept for callers that read it
+
+        links = tk.Frame(footer, bg=p.sidebar_footer)
+        links.pack(fill="x", pady=(self.px(8), 0))
+        self.theme_link_var = tk.StringVar(value=f"Theme: {self.ui_settings['theme'].title()}")
+        theme_link = tk.Label(links, textvariable=self.theme_link_var, bg=p.sidebar_footer, fg=p.sidebar_accent,
+                              font=F(8, "bold"), cursor="hand2", anchor="w")
+        theme_link.pack(side="left")
+        theme_link.bind("<Button-1>", lambda _e: self._cycle_theme())
+        hub_link = tk.Label(links, text="Releases Hub", bg=p.sidebar_footer, fg=p.sidebar_accent, font=F(8, "bold"),
+                            cursor="hand2", anchor="e")
+        hub_link.pack(side="right")
         hub_link.bind("<Button-1>", lambda _e: webbrowser.open(PAGES_URL))
 
-        # Right main area: crisp white header + swappable page stack
-        main_col = tk.Frame(shell, bg="#f8fafc")
+        main_col = tk.Frame(self.shell, bg=p.bg)
         main_col.pack(side="left", fill="both", expand=True)
 
-        topbar = tk.Frame(main_col, bg="#ffffff", padx=24, pady=14)
+        topbar = tk.Frame(main_col, bg=p.surface, padx=self.px(24), pady=self.px(14))
         topbar.pack(fill="x")
-        title_col = tk.Frame(topbar, bg="#ffffff")
+        title_col = tk.Frame(topbar, bg=p.surface)
         title_col.pack(side="left", fill="x", expand=True)
         self.page_title_var = tk.StringVar(value="Overview")
         self.page_subtitle_var = tk.StringVar(value="")
-        tk.Label(title_col, textvariable=self.page_title_var, bg="#ffffff", fg="#0f172a", font=("Segoe UI", 16, "bold")).pack(anchor="w")
-        tk.Label(title_col, textvariable=self.page_subtitle_var, bg="#ffffff", fg="#64748b", font=("Segoe UI", 9)).pack(anchor="w", pady=(1, 0))
+        tk.Label(title_col, textvariable=self.page_title_var, bg=p.surface, fg=p.text, font=F(16, "bold")).pack(anchor="w")
+        tk.Label(title_col, textvariable=self.page_subtitle_var, bg=p.surface, fg=p.text_subtle, font=F(9)).pack(anchor="w", pady=(1, 0))
 
-        right_bar = tk.Frame(topbar, bg="#ffffff")
+        right_bar = tk.Frame(topbar, bg=p.surface)
         right_bar.pack(side="right", anchor="e")
-        self.update_banner_button = ttk.Button(
-            right_bar,
-            text="Update available",
-            style="UpdatePill.TButton",
-            command=lambda: self._show_page("updates"),
-        )
+        self.update_banner_button = ttk.Button(right_bar, text="Update available", style="UpdatePill.TButton",
+                                               command=lambda: self._show_page("updates"))
         self.top_status = tk.StringVar(value="Checking laptop and USB vault...")
-        tk.Label(right_bar, textvariable=self.top_status, bg="#f1f5f9", fg="#0369a1", font=("Segoe UI", 8, "bold"), padx=10, pady=5).pack(side="right", padx=(10, 0))
+        self.top_status_lbl = tk.Label(right_bar, textvariable=self.top_status, bg=p.info_bg, fg=p.info,
+                                       font=F(8, "bold"), padx=self.px(10), pady=self.px(5))
+        self.top_status_lbl.pack(side="right", padx=(self.px(10), 0))
 
-        tk.Frame(main_col, bg="#e2e8f0", height=1).pack(fill="x")
+        tk.Frame(main_col, bg=p.border, height=1).pack(fill="x")
 
-        self.page_stack = ttk.Frame(main_col, padding=(20, 16, 20, 16))
+        self.page_stack = ttk.Frame(main_col, style="Page.TFrame", padding=(self.px(20), self.px(16), self.px(20), self.px(16)))
         self.page_stack.pack(fill="both", expand=True)
         self.page_stack.grid_rowconfigure(0, weight=1)
         self.page_stack.grid_columnconfigure(0, weight=1)
 
         for key, _title, _subtitle in NAV_PAGES:
-            frame = ttk.Frame(self.page_stack)
-            frame.grid(row=0, column=0, sticky="nsew")
-            self._pages[key] = frame
-
-        self.overview_tab = self._pages["overview"]
-        self.rules_tab = self._pages["rules"]
-        self.storage_tab = self._pages["storage"]
-        self.evidence_tab = self._pages["evidence"]
-        self.protection_tab = self._pages["protection"]
-        self.updates_tab = self._pages["updates"]
+            if key in SCROLLING_PAGES:
+                page = ScrollablePage(self.page_stack, background=p.bg)
+                page.grid(row=0, column=0, sticky="nsew")
+                self._pages[key] = page
+                setattr(self, f"{key}_tab", page.body)
+            else:
+                frame = ttk.Frame(self.page_stack, style="Page.TFrame")
+                frame.grid(row=0, column=0, sticky="nsew")
+                self._pages[key] = frame
+                setattr(self, f"{key}_tab", frame)
 
         self._build_overview()
         self._build_rules()
@@ -686,14 +1163,44 @@ class TripWireApp:
         self._build_protection()
         self._build_updates()
 
+    def _bind_shortcuts(self) -> None:
+        modifier = "Command" if sys.platform == "darwin" else "Control"
+        for index, (key, _title, _subtitle) in enumerate(NAV_PAGES, start=1):
+            self.root.bind_all(f"<{modifier}-Key-{index}>", lambda _e, page_key=key: self._show_page(page_key))
+        self.root.bind_all("<F5>", lambda _e: self._refresh_current_page())
+        self.root.bind_all(f"<{modifier}-Key-r>", lambda _e: self._refresh_current_page())
+        self.root.bind_all(f"<{modifier}-Key-s>", lambda _e: self._shortcut_save())
+
+    def _refresh_current_page(self) -> None:
+        page = self._current_page
+        if page == "protection":
+            self._refresh_protection()
+        elif page == "updates":
+            self._check_updates()
+        elif page == "storage":
+            self._scan_candidates()
+            self._request_refresh()
+        else:
+            self._request_refresh()
+
+    def _shortcut_save(self) -> None:
+        if self._current_page == "rules":
+            self._save_rules_settings()
+
+    def _paint_nav(self, key: str, state: str) -> None:
+        p = self.p
+        row, accent, icon, lbl = self._nav_buttons[key]
+        bg = p.sidebar_bg if state == "idle" else p.sidebar_hover
+        fg = p.sidebar_text if state == "idle" else p.sidebar_text_active
+        for widget in (row, icon, lbl, row.hint):  # type: ignore[attr-defined]
+            widget.configure(bg=bg)
+        accent.configure(bg=p.sidebar_accent if state == "active" else bg)
+        lbl.configure(fg=fg, font=F(10, "bold") if state == "active" else F(10))
+        draw_nav_icon(icon, key, p.sidebar_accent if state == "active" else fg, self.px(18))
+
     def _on_nav_hover(self, key: str, entering: bool) -> None:
-        if key == self._current_page:
-            return
-        row, accent, lbl = self._nav_buttons[key]
-        bg = "#1e293b" if entering else "#0f172a"
-        row.configure(bg=bg)
-        accent.configure(bg=bg)
-        lbl.configure(bg=bg, fg="#ffffff" if entering else "#cbd5e1")
+        if key != self._current_page:
+            self._paint_nav(key, "hover" if entering else "idle")
 
     def _show_page(self, key: str) -> None:
         if key not in self._pages:
@@ -701,428 +1208,470 @@ class TripWireApp:
         self._current_page = key
         self._pages[key].tkraise()
         for page_key, title, subtitle in NAV_PAGES:
-            row, accent, lbl = self._nav_buttons[page_key]
             if page_key == key:
                 self.page_title_var.set(title)
                 self.page_subtitle_var.set(subtitle)
-                row.configure(bg="#1e293b")
-                accent.configure(bg="#38bdf8")
-                lbl.configure(bg="#1e293b", fg="#ffffff", font=("Segoe UI", 10, "bold"))
-            else:
-                row.configure(bg="#0f172a")
-                accent.configure(bg="#0f172a")
-                lbl.configure(bg="#0f172a", fg="#cbd5e1", font=("Segoe UI", 10))
+            self._paint_nav(page_key, "active" if page_key == key else "idle")
 
-    @staticmethod
-    def _card(parent: ttk.Frame, title: str, value_var: tk.StringVar) -> tuple[ttk.Frame, ttk.Label]:
-        card = ttk.Frame(parent, style="Card.TFrame", padding=14)
-        ttk.Label(card, text=title.upper(), style="CardTitle.TLabel").pack(anchor="w")
-        value_label = ttk.Label(card, textvariable=value_var, style="CardValue.TLabel", wraplength=220)
-        value_label.pack(anchor="w", pady=(6, 2))
-        return card, value_label
+    # ------------------------------------------------------------------
+    # Pages
+    # ------------------------------------------------------------------
+
+    def _empty_state(self, parent: tk.Misc, text: str) -> tk.Label:
+        """A centred message placed over an empty table."""
+        label = tk.Label(parent, text=text, bg=self.p.surface, fg=self.p.text_subtle, font=F(10),
+                         justify="center", wraplength=self.px(460))
+        return label
 
     def _build_overview(self) -> None:
-        cards = ttk.Frame(self.overview_tab)
-        cards.pack(fill="x", pady=(0, 14))
-        self.agent_card_var = tk.StringVar(value="Stopped")
-        self.vault_card_var = tk.StringVar(value="Not set up")
+        p = self.p
+        tab = self.overview_tab
+        cards = ttk.Frame(tab, style="Page.TFrame")
+        cards.pack(fill="x", pady=(0, self.px(12)))
+        self.agent_card_var = tk.StringVar(value="Checking...")
+        self.vault_card_var = tk.StringVar(value="Checking...")
         self.camera_card_var = tk.StringVar(value="Off (safe default)")
         self.protection_card_var = tk.StringVar(value="Checking...")
-
         c1, self.agent_card_lbl = self._card(cards, "Monitoring Agent", self.agent_card_var)
         c2, self.vault_card_lbl = self._card(cards, "USB Evidence Vault", self.vault_card_var)
         c3, self.camera_card_lbl = self._card(cards, "Face Capture", self.camera_card_var)
         c4, self.protection_card_lbl = self._card(cards, "Disk Protection", self.protection_card_var)
-        c1.pack(side="left", fill="both", expand=True, padx=(0, 8))
-        c2.pack(side="left", fill="both", expand=True, padx=4)
-        c3.pack(side="left", fill="both", expand=True, padx=4)
-        c4.pack(side="left", fill="both", expand=True, padx=(8, 0))
+        self._card_row(cards, [c1, c2, c3, c4])
 
-        checklist = ttk.LabelFrame(self.overview_tab, text="Quick Setup Checklist (start here)", padding=14)
-        checklist.pack(fill="x", pady=(0, 14))
-        self._step_badges: dict[str, ttk.Label] = {}
+        checklist, checklist_header = self._section(tab, "Quick setup checklist", "Start here")
+        self._checklist_body = checklist
+        self.checklist_summary_var = tk.StringVar(value="")
+        self.checklist_summary_lbl = tk.Label(checklist_header, textvariable=self.checklist_summary_var, bg=p.surface,
+                                              fg=p.warn, font=F(9, "bold"))
+        self.checklist_summary_lbl.pack(side="right")
+        self._step_badges: dict[str, tk.Label] = {}
         self._step_texts: dict[str, tk.StringVar] = {}
         steps = [
-            ("vault", "1. Connect a USB drive and set up TripWire_Vault", "Open Storage", lambda: self._show_page("storage")),
-            ("camera", "2. Turn on face capture for wrong password attempts", "Open Rules & Camera", lambda: self._show_page("rules")),
-            ("agent", "3. Start the background monitoring agent", "Start Agent", self._start_agent),
-            ("protection", "4. Check disk encryption (BitLocker / FileVault / LUKS)", "Open Protection", lambda: self._show_page("protection")),
+            ("vault", "Connect a USB drive and set up TripWire_Vault", "Open Storage", lambda: self._show_page("storage")),
+            ("camera", "Turn on face capture for wrong password attempts", "Open Rules & Camera", lambda: self._show_page("rules")),
+            ("agent", "Start the background monitoring agent", "Start Agent", self._start_agent),
+            ("protection", "Check disk encryption (BitLocker / FileVault / LUKS)", "Open Protection", lambda: self._show_page("protection")),
         ]
         for row_idx, (key, default_text, btn_label, callback) in enumerate(steps):
-            badge = ttk.Label(checklist, text="TODO", width=7, anchor="center", font=("Segoe UI", 8, "bold"))
-            badge.grid(row=row_idx, column=0, sticky="w", padx=(0, 10), pady=5)
-            text_var = tk.StringVar(value=default_text)
-            ttk.Label(checklist, textvariable=text_var, wraplength=600).grid(row=row_idx, column=1, sticky="w", pady=5)
-            ttk.Button(checklist, text=btn_label, command=callback).grid(row=row_idx, column=2, sticky="e", padx=(10, 0), pady=5)
+            badge = tk.Label(checklist, text="TO DO", width=7, font=F(8, "bold"), bg=p.warn_bg, fg=p.warn, pady=self.px(2))
+            badge.grid(row=row_idx, column=0, sticky="w", padx=(0, self.px(12)), pady=self.px(2))
+            text_var = tk.StringVar(value=f"{row_idx + 1}. {default_text}")
+            ttk.Label(checklist, textvariable=text_var).grid(row=row_idx, column=1, sticky="w", pady=self.px(2))
+            ttk.Button(checklist, text=f"{btn_label} \u203a", style="Link.TButton", command=callback).grid(
+                row=row_idx, column=2, sticky="e", padx=(self.px(10), 0), pady=self.px(1))
             self._step_badges[key] = badge
             self._step_texts[key] = text_var
         checklist.columnconfigure(1, weight=1)
 
-        agent_box = ttk.LabelFrame(self.overview_tab, text="Background Monitoring Controls", padding=14)
-        agent_box.pack(fill="both", expand=True)
-        self.agent_status_var = tk.StringVar(value="Agent is stopped.")
-        ttk.Label(agent_box, textvariable=self.agent_status_var, wraplength=840).pack(anchor="w", pady=(0, 10))
+        agent_box, _ = self._section(tab, "Background monitoring")
+        self.agent_status_var = tk.StringVar(value="Checking agent status...")
+        ttk.Label(agent_box, textvariable=self.agent_status_var, wraplength=self.px(820), justify="left").pack(anchor="w", pady=(0, self.px(10)))
         button_row = ttk.Frame(agent_box)
-        button_row.pack(anchor="w")
+        button_row.pack(anchor="w", fill="x")
         self.start_button = ttk.Button(button_row, text="Start agent", style="Accent.TButton", command=self._start_agent)
-        self.start_button.pack(side="left", padx=(0, 8))
-        self.stop_button = ttk.Button(button_row, text="Stop agent", command=self._stop_agent, state="disabled")
-        self.stop_button.pack(side="left", padx=5)
-        self.task_install_button = ttk.Button(button_row, text="Auto-start at sign-in...", command=self._install_task)
-        self.task_install_button.pack(side="left", padx=5)
-        self.task_verify_button = ttk.Button(button_row, text="Verify auto-start", command=self._verify_task)
-        self.task_verify_button.pack(side="left", padx=5)
-        self.task_remove_button = ttk.Button(button_row, text="Remove auto-start...", command=self._remove_task)
-        self.task_remove_button.pack(side="left", padx=5)
-        ttk.Button(button_row, text="Open agent log", command=self._open_agent_log).pack(side="left", padx=5)
+        self.stop_button = ttk.Button(button_row, text="Stop agent", command=self._stop_agent)
+        self.start_button.pack(side="left", padx=(0, self.px(8)))
+        self._agent_button_anchor = ttk.Frame(button_row)
+        self._agent_button_anchor.pack(side="left")
+        if os.name == "nt":
+            self.task_install_button = ttk.Button(self._agent_button_anchor, text="Auto-start at sign-in...", command=self._install_task)
+            self.task_install_button.pack(side="left", padx=self.px(4))
+            self.task_verify_button = ttk.Button(self._agent_button_anchor, text="Verify auto-start", command=self._verify_task)
+            self.task_verify_button.pack(side="left", padx=self.px(4))
+            self.task_remove_button = ttk.Button(self._agent_button_anchor, text="Remove auto-start...", command=self._remove_task)
+            self.task_remove_button.pack(side="left", padx=self.px(4))
+        ttk.Button(button_row, text="Open agent log", command=self._open_agent_log).pack(side="left", padx=self.px(4))
         if os.name != "nt":
-            for button in (self.task_install_button, self.task_verify_button, self.task_remove_button):
-                button.configure(state="disabled")
-
-        self.agent_log_var = tk.StringVar(value="Recent agent status messages will appear here once started.")
-        ttk.Label(agent_box, textvariable=self.agent_log_var, style="Sub.TLabel", wraplength=840, justify="left").pack(anchor="w", pady=(10, 6))
+            ttk.Label(agent_box, text=autostart_hint(platform.system()), style="Hint.TLabel",
+                      wraplength=self.px(820), justify="left").pack(anchor="w", pady=(self.px(8), 0))
+        self.agent_log_var = tk.StringVar(value="")
         self.coverage_var = tk.StringVar(value="")
-        ttk.Label(agent_box, textvariable=self.coverage_var, style="Sub.TLabel", wraplength=840, justify="left").pack(anchor="w", pady=(4, 0))
+        ttk.Label(agent_box, textvariable=self.coverage_var, style="Sub.TLabel", wraplength=self.px(820), justify="left").pack(anchor="w", pady=(self.px(8), 0))
+
+        recent, recent_header = self._section(tab, "Recent activity", pady=(0, 0))
+        ttk.Button(recent_header, text="View all evidence", style="Link.TButton",
+                   command=lambda: self._show_page("evidence")).pack(side="right")
+        holder = ttk.Frame(recent)
+        holder.pack(fill="both", expand=True)
+        self.recent_tree = ttk.Treeview(holder, columns=("time", "what", "flags"), show="headings", selectmode="none", height=6)
+        for column, heading, width, stretch in (("time", "Time", 150, False), ("what", "What happened", 240, True), ("flags", "Risk", 200, True)):
+            self.recent_tree.heading(column, text=heading)
+            self.recent_tree.column(column, width=self.px(width), stretch=stretch)
+        self._configure_row_tags(self.recent_tree)
+        self.recent_tree.pack(fill="both", expand=True)
+        self.recent_tree.bind("<Double-Button-1>", lambda _e: self._show_page("evidence"))
+        self.recent_empty = self._empty_state(holder, "No activity yet. Start the agent, or send a test alert from Evidence to check logging.")
+
+    def _configure_row_tags(self, tree: ttk.Treeview) -> None:
+        tree.tag_configure("bad", background=self.p.bad_bg, foreground=self.p.text)
+        tree.tag_configure("warn", background=self.p.warn_bg, foreground=self.p.text)
+        tree.tag_configure("info", foreground=self.p.text_muted)
 
     def _build_rules(self) -> None:
-        cam_box = ttk.LabelFrame(self.rules_tab, text="Webcam Capture Rules", padding=14)
-        cam_box.pack(fill="x", pady=(0, 12))
+        p = self.p
+        tab = self.rules_tab
+        cam_box, _ = self._section(tab, "Webcam capture", "Off by default; only on devices you own")
         self.camera_enabled_var = tk.BooleanVar(value=self.config.camera.enabled)
-        ttk.Checkbutton(
-            cam_box,
-            text="Enable webcam photo capture when selected events occur",
-            variable=self.camera_enabled_var,
-        ).pack(anchor="w")
+        ttk.Checkbutton(cam_box, text="Take a webcam photo when one of the selected events happens",
+                        variable=self.camera_enabled_var).pack(anchor="w")
 
         triggers_frame = ttk.Frame(cam_box)
-        triggers_frame.pack(fill="x", pady=(10, 6))
-        ttk.Label(triggers_frame, text="Take a photo on:", font=("Segoe UI", 9, "bold")).pack(anchor="w", pady=(0, 4))
+        triggers_frame.pack(fill="x", pady=(self.px(10), self.px(4)))
+        ttk.Label(triggers_frame, text="Take a photo on:", style="Strong.TLabel").pack(anchor="w", pady=(0, self.px(4)))
         configured_triggers = {item.upper() for item in self.config.camera.capture_on}
         self.trigger_vars: dict[str, tk.BooleanVar] = {}
         for event_code, label in CAPTURE_TRIGGER_CHOICES:
             var = tk.BooleanVar(value=event_code in configured_triggers)
             self.trigger_vars[event_code] = var
-            ttk.Checkbutton(triggers_frame, text=label, variable=var).pack(anchor="w", padx=(14, 0), pady=1)
+            ttk.Checkbutton(triggers_frame, text=label, variable=var).pack(anchor="w", padx=(self.px(14), 0), pady=1)
 
         cam_opts = ttk.Frame(cam_box)
-        cam_opts.pack(fill="x", pady=(8, 4))
-        ttk.Label(cam_opts, text="Webcam device index:").pack(side="left")
+        cam_opts.pack(fill="x", pady=(self.px(8), self.px(4)))
+        ttk.Label(cam_opts, text="Webcam device number:").pack(side="left")
         self.camera_index_var = tk.StringVar(value=str(self.config.camera.device_index))
-        ttk.Spinbox(cam_opts, from_=0, to=10, textvariable=self.camera_index_var, width=5).pack(side="left", padx=(8, 12))
-        ttk.Label(cam_opts, text="(Use 0 for default webcam; try 1 if 0 is an IR camera)", style="Sub.TLabel").pack(side="left")
+        self.camera_index_entry = ttk.Spinbox(cam_opts, from_=0, to=10, textvariable=self.camera_index_var, width=5)
+        self.camera_index_entry.pack(side="left", padx=(self.px(8), self.px(12)))
+        ttk.Label(cam_opts, text="0 is the default webcam; try 1 if 0 is an infrared camera", style="Hint.TLabel").pack(side="left")
 
         self.local_fallback_var = tk.BooleanVar(value=self.config.camera.allow_capture_without_external_storage)
-        ttk.Checkbutton(
-            cam_box,
-            text="Allow saving photos locally on this laptop if the external USB drive is unplugged",
-            variable=self.local_fallback_var,
-        ).pack(anchor="w", pady=(6, 8))
-
+        ttk.Checkbutton(cam_box, text="Save photos on this laptop when the USB vault is unplugged",
+                        variable=self.local_fallback_var).pack(anchor="w", pady=(self.px(6), self.px(10)))
         ttk.Button(cam_box, text="Test webcam now (saves one test photo)", command=self._test_camera).pack(anchor="w")
 
-        timing_box = ttk.LabelFrame(self.rules_tab, text="Timing, Quiet Hours, and Monitors", padding=14)
-        timing_box.pack(fill="x", pady=(0, 12))
-
+        timing_box, _ = self._section(tab, "Timing and quiet hours")
         self.off_start_var = tk.StringVar(value=self.config.agent.off_hours_start)
         self.off_end_var = tk.StringVar(value=self.config.agent.off_hours_end)
         self.capture_cooldown_var = tk.StringVar(value=str(self.config.agent.capture_cooldown_seconds))
         self.poll_interval_var = tk.StringVar(value=str(self.config.agent.poll_interval_seconds))
         self.burst_window_var = tk.StringVar(value=str(self.config.agent.event_log_cooldown_seconds))
+        self._rule_entries: dict[str, ttk.Entry] = {}
+        self._rule_hints: dict[str, ttk.Label] = {}
 
-        ttk.Label(timing_box, text="Off-hours alert window (24h HH:MM):").grid(row=0, column=0, sticky="w", pady=4)
-        hours_row = ttk.Frame(timing_box)
-        hours_row.grid(row=0, column=1, sticky="w", padx=(10, 0), pady=4)
-        ttk.Entry(hours_row, textvariable=self.off_start_var, width=8).pack(side="left")
-        ttk.Label(hours_row, text=" to ").pack(side="left")
-        ttk.Entry(hours_row, textvariable=self.off_end_var, width=8).pack(side="left")
-        ttk.Label(hours_row, text="  (Flags logins during these hours)", style="Sub.TLabel").pack(side="left")
+        def field_row(row: int, key: str, label: str, hint: str, var: tk.StringVar | None = None, pair: tuple[tk.StringVar, tk.StringVar] | None = None) -> None:
+            ttk.Label(timing_box, text=label).grid(row=row, column=0, sticky="w", pady=self.px(4))
+            cell = ttk.Frame(timing_box)
+            cell.grid(row=row, column=1, sticky="w", padx=(self.px(12), 0), pady=self.px(4))
+            if pair:
+                start = ttk.Entry(cell, textvariable=pair[0], width=7)
+                start.pack(side="left")
+                ttk.Label(cell, text=" to ").pack(side="left")
+                end = ttk.Entry(cell, textvariable=pair[1], width=7)
+                end.pack(side="left")
+                self._rule_entries["off_start"] = start
+                self._rule_entries["off_end"] = end
+            else:
+                entry = ttk.Entry(cell, textvariable=var, width=9)
+                entry.pack(side="left")
+                self._rule_entries[key] = entry
+            hint_label = ttk.Label(cell, text=hint, style="Hint.TLabel")
+            hint_label.pack(side="left", padx=(self.px(10), 0))
+            hint_label.default_text = hint  # type: ignore[attr-defined]
+            self._rule_hints[key] = hint_label
 
-        ttk.Label(timing_box, text="Wait between photos (seconds):").grid(row=1, column=0, sticky="w", pady=4)
-        ttk.Entry(timing_box, textvariable=self.capture_cooldown_var, width=10).grid(row=1, column=1, sticky="w", padx=(10, 0), pady=4)
+        field_row(0, "off_hours", "Off-hours window (24-hour HH:MM)", "Logins in this window are flagged", pair=(self.off_start_var, self.off_end_var))
+        field_row(1, "capture_cooldown", "Wait between photos (seconds)", "0 to 86400", var=self.capture_cooldown_var)
+        field_row(2, "poll_interval", "Check every (seconds)", "1 to 3600", var=self.poll_interval_var)
+        field_row(3, "burst_window", "Group repeated wrong passwords (seconds)", "0 logs every attempt separately", var=self.burst_window_var)
 
-        ttk.Label(timing_box, text="Check interval (seconds):").grid(row=2, column=0, sticky="w", pady=4)
-        ttk.Entry(timing_box, textvariable=self.poll_interval_var, width=10).grid(row=2, column=1, sticky="w", padx=(10, 0), pady=4)
-
-        ttk.Label(timing_box, text="Group repeated wrong passwords (seconds):").grid(row=3, column=0, sticky="w", pady=4)
-        burst_row = ttk.Frame(timing_box)
-        burst_row.grid(row=3, column=1, sticky="w", padx=(10, 0), pady=4)
-        ttk.Entry(burst_row, textvariable=self.burst_window_var, width=10).pack(side="left")
-        ttk.Label(burst_row, text="  (Set to 0 to log every attempt separately)", style="Sub.TLabel").pack(side="left")
-
+        monitors_box, _ = self._section(tab, "What TripWire watches")
         self.mon_win_sec_var = tk.BooleanVar(value=self.config.monitors.windows_security)
         self.mon_win_usb_var = tk.BooleanVar(value=self.config.monitors.windows_usb_storage)
         self.mon_lin_auth_var = tk.BooleanVar(value=self.config.monitors.linux_auth_log)
         self.mon_lin_usb_var = tk.BooleanVar(value=self.config.monitors.linux_usb_storage)
         self.mon_lin_mnt_var = tk.BooleanVar(value=self.config.monitors.linux_external_mounts)
+        monitor_vars = {
+            "windows_security": self.mon_win_sec_var,
+            "windows_usb_storage": self.mon_win_usb_var,
+            "linux_auth_log": self.mon_lin_auth_var,
+            "linux_usb_storage": self.mon_lin_usb_var,
+            "linux_external_mounts": self.mon_lin_mnt_var,
+        }
+        for key, title, description in monitor_choices(platform.system()):
+            ttk.Checkbutton(monitors_box, text=title, variable=monitor_vars[key]).pack(anchor="w", pady=(self.px(4), 0))
+            ttk.Label(monitors_box, text=description, style="Hint.TLabel", wraplength=self.px(760),
+                      justify="left").pack(anchor="w", padx=(self.px(26), 0), pady=(0, self.px(4)))
 
-        mon_row = ttk.Frame(timing_box)
-        mon_row.grid(row=4, column=0, columnspan=2, sticky="w", pady=(8, 0))
-        ttk.Label(mon_row, text="Active monitors:", font=("Segoe UI", 9, "bold")).pack(side="left", padx=(0, 10))
-        if platform.system() == "Windows":
-            ttk.Checkbutton(mon_row, text="Windows login & unlock events", variable=self.mon_win_sec_var).pack(side="left", padx=(0, 12))
-            ttk.Checkbutton(mon_row, text="USB storage connections", variable=self.mon_win_usb_var).pack(side="left")
-        elif platform.system() == "Linux":
-            ttk.Checkbutton(mon_row, text="Linux auth logs", variable=self.mon_lin_auth_var).pack(side="left", padx=(0, 12))
-            ttk.Checkbutton(mon_row, text="USB storage devices", variable=self.mon_lin_usb_var).pack(side="left", padx=(0, 12))
-            ttk.Checkbutton(mon_row, text="External mounts", variable=self.mon_lin_mnt_var).pack(side="left")
-        else:
-            ttk.Checkbutton(mon_row, text="External drive mounts", variable=self.mon_lin_mnt_var).pack(side="left")
-
-        save_row = ttk.Frame(self.rules_tab)
-        save_row.pack(fill="x", pady=(4, 0))
-        ttk.Button(save_row, text="Save Rules & Camera Settings", style="Accent.TButton", command=self._save_rules_settings).pack(side="left")
+        save_row = ttk.Frame(tab, style="Page.TFrame")
+        save_row.pack(fill="x", pady=(self.px(2), self.px(4)))
+        self.save_rules_button = ttk.Button(save_row, text="Save Rules & Camera Settings", style="Accent.TButton",
+                                            command=self._save_rules_settings)
+        self.save_rules_button.pack(side="left")
         self.rules_status_var = tk.StringVar(value="")
-        ttk.Label(save_row, textvariable=self.rules_status_var, style="Sub.TLabel").pack(side="left", padx=(12, 0))
+        self.rules_status_lbl = tk.Label(save_row, textvariable=self.rules_status_var, bg=p.bg, fg=p.text_muted, font=F(9, "bold"))
+        self.rules_status_lbl.pack(side="left", padx=(self.px(12), 0))
+        ttk.Label(save_row, text=f"{SHORTCUT_PREFIX}S saves", style="PageSub.TLabel").pack(side="right")
+
+        self._rules_snapshot = self._rules_values()
+        for var in self._rules_vars():
+            var.trace_add("write", lambda *_args: self._on_rules_changed())
+        self._on_rules_changed()
+
+    def _rules_vars(self) -> list[tk.Variable]:
+        return [
+            self.camera_enabled_var, *self.trigger_vars.values(), self.camera_index_var, self.local_fallback_var,
+            self.off_start_var, self.off_end_var, self.capture_cooldown_var, self.poll_interval_var, self.burst_window_var,
+            self.mon_win_sec_var, self.mon_win_usb_var, self.mon_lin_auth_var, self.mon_lin_usb_var, self.mon_lin_mnt_var,
+        ]
+
+    def _rules_values(self) -> tuple:
+        values = []
+        for var in self._rules_vars():
+            value = var.get()
+            values.append(value.strip() if isinstance(value, str) else value)
+        return tuple(values)
+
+    def _rules_dirty(self) -> bool:
+        return hasattr(self, "trigger_vars") and self._rules_values() != self._rules_snapshot
+
+    def _rules_errors(self) -> dict[str, str]:
+        return rules_form_errors(
+            off_start=self.off_start_var.get(), off_end=self.off_end_var.get(),
+            capture_cooldown=self.capture_cooldown_var.get(), poll_interval=self.poll_interval_var.get(),
+            burst_window=self.burst_window_var.get(), device_index=self.camera_index_var.get(),
+        )
+
+    def _on_rules_changed(self) -> None:
+        errors = self._rules_errors()
+        for key, hint_label in self._rule_hints.items():
+            message = errors.get(key)
+            hint_label.configure(text=message or hint_label.default_text,  # type: ignore[attr-defined]
+                                 style="Error.TLabel" if message else "Hint.TLabel")
+        invalid_entries = {
+            "off_start": "off_hours" in errors and validate_hhmm(self.off_start_var.get()) is not None,
+            "off_end": "off_hours" in errors and validate_hhmm(self.off_end_var.get()) is not None,
+            "capture_cooldown": "capture_cooldown" in errors,
+            "poll_interval": "poll_interval" in errors,
+            "burst_window": "burst_window" in errors,
+        }
+        for key, invalid in invalid_entries.items():
+            self._rule_entries[key].configure(style="Invalid.TEntry" if invalid else "TEntry")
+        self.camera_index_entry.configure(style="Invalid.TSpinbox" if "device_index" in errors else "TSpinbox")
+        dirty = self._rules_dirty()
+        if errors:
+            message, tone = ("Fix the highlighted fields to save." if "device_index" not in errors
+                             else errors["device_index"]), "bad"
+        elif dirty:
+            message, tone = "Unsaved changes", "warn"
+        else:
+            message, tone = self._rules_saved_message, "ok"
+        self.rules_status_var.set(message)
+        self.rules_status_lbl.configure(fg=self.p.tone(tone))
+        self.save_rules_button.configure(state="normal" if dirty and not errors else "disabled")
 
     def _build_storage(self) -> None:
-        quick_box = ttk.LabelFrame(self.storage_tab, text="1. Quick External Drive Setup (Recommended)", padding=14)
-        quick_box.pack(fill="x", pady=(0, 12))
+        tab = self.storage_tab
+        quick_box, _ = self._section(tab, "Quick external drive setup", "Recommended")
         self.candidate_var = tk.StringVar(value="")
         picker_row = ttk.Frame(quick_box)
         picker_row.pack(fill="x")
-        self.candidate_combo = ttk.Combobox(picker_row, textvariable=self.candidate_var, state="readonly", width=64)
+        self.candidate_combo = ttk.Combobox(picker_row, textvariable=self.candidate_var, state="readonly", width=56)
         self.candidate_combo.pack(side="left", fill="x", expand=True)
         self.candidate_combo.bind("<<ComboboxSelected>>", self._select_candidate)
-        ttk.Button(picker_row, text="Rescan drives", command=self._scan_candidates).pack(side="left", padx=(8, 0))
-
+        ttk.Button(picker_row, text="Rescan drives", command=self._scan_candidates).pack(side="left", padx=(self.px(8), 0))
         quick_actions = ttk.Frame(quick_box)
-        quick_actions.pack(anchor="w", pady=(10, 0))
-        ttk.Button(
-            quick_actions,
-            text="Use Selected Drive & Set Up Vault",
-            style="Accent.TButton",
-            command=self._quick_setup_storage,
-        ).pack(side="left")
-        ttk.Button(quick_actions, text="Open Vault Folder", command=self._open_vault).pack(side="left", padx=8)
-        ttk.Button(quick_actions, text="Run Write Test", command=self._test_storage).pack(side="left", padx=4)
+        quick_actions.pack(anchor="w", pady=(self.px(10), 0))
+        ttk.Button(quick_actions, text="Use Selected Drive & Set Up Vault", style="Accent.TButton",
+                   command=self._quick_setup_storage).pack(side="left")
+        ttk.Button(quick_actions, text="Open Vault Folder", command=self._open_vault).pack(side="left", padx=self.px(8))
+        ttk.Button(quick_actions, text="Run Write Test", command=self._test_storage).pack(side="left", padx=self.px(4))
 
-        status_box = ttk.LabelFrame(self.storage_tab, text="2. Current Vault Status", padding=14)
-        status_box.pack(fill="x", pady=(0, 12))
-        self.storage_status_var = tk.StringVar(value="Not checked yet.")
-        self.storage_status_label = ttk.Label(status_box, textvariable=self.storage_status_var, wraplength=840, justify="left")
-        self.storage_status_label.pack(anchor="w")
+        status_box, _ = self._section(tab, "Current vault status")
+        self.storage_status_var = tk.StringVar(value="Checking...")
+        self.storage_status_label = tk.Label(status_box, textvariable=self.storage_status_var, bg=self.p.surface,
+                                             fg=self.p.text, font=F(10), wraplength=self.px(800), justify="left", anchor="w")
+        self.storage_status_label.pack(anchor="w", fill="x")
 
-        form = ttk.LabelFrame(self.storage_tab, text="3. Advanced Volume Identity (Auto-filled)", padding=14)
-        form.pack(fill="both", expand=True)
+        form, adv_header = self._section(tab, "Advanced drive identity", "Filled in automatically by quick setup")
+        self._advanced_toggle_var = tk.StringVar()
+        ttk.Button(adv_header, textvariable=self._advanced_toggle_var, style="Link.TButton",
+                   command=self._toggle_advanced_storage).pack(side="right")
+        self._advanced_body = form
         self.mount_path_var = tk.StringVar(value=self.config.storage.mount_path or "")
         self.label_var = tk.StringVar(value=self.config.storage.expected_label or "")
         self.uuid_var = tk.StringVar(value=self.config.storage.expected_uuid or "")
         self.unverified_var = tk.BooleanVar(value=self.config.storage.allow_unverified_mount)
-
-        ttk.Label(form, text="Drive root (e.g. E:\\)").grid(row=0, column=0, sticky="w", padx=(0, 8), pady=4)
-        ttk.Entry(form, textvariable=self.mount_path_var, width=54).grid(row=0, column=1, sticky="ew", pady=4)
-        ttk.Button(form, text="Browse...", command=self._browse_mount).grid(row=0, column=2, padx=(8, 0), pady=4)
-
-        ttk.Label(form, text="Volume label").grid(row=1, column=0, sticky="w", padx=(0, 8), pady=4)
-        ttk.Entry(form, textvariable=self.label_var, width=40).grid(row=1, column=1, sticky="w", pady=4)
-
-        ttk.Label(form, text="Volume UUID / serial").grid(row=2, column=0, sticky="w", padx=(0, 8), pady=4)
-        ttk.Entry(form, textvariable=self.uuid_var, width=40).grid(row=2, column=1, sticky="w", pady=4)
-
-        ttk.Checkbutton(
-            form,
-            text="Allow an unverified mounted drive (only if your USB has no label or serial)",
-            variable=self.unverified_var,
-        ).grid(row=3, column=1, sticky="w", pady=(4, 8))
+        ttk.Label(form, text="Drive root (for example E:\\)").grid(row=0, column=0, sticky="w", padx=(0, self.px(8)), pady=self.px(4))
+        ttk.Entry(form, textvariable=self.mount_path_var, width=48).grid(row=0, column=1, sticky="ew", pady=self.px(4))
+        ttk.Button(form, text="Browse...", command=self._browse_mount).grid(row=0, column=2, padx=(self.px(8), 0), pady=self.px(4))
+        ttk.Label(form, text="Volume label").grid(row=1, column=0, sticky="w", padx=(0, self.px(8)), pady=self.px(4))
+        ttk.Entry(form, textvariable=self.label_var, width=36).grid(row=1, column=1, sticky="w", pady=self.px(4))
+        ttk.Label(form, text="Volume UUID / serial").grid(row=2, column=0, sticky="w", padx=(0, self.px(8)), pady=self.px(4))
+        ttk.Entry(form, textvariable=self.uuid_var, width=36).grid(row=2, column=1, sticky="w", pady=self.px(4))
+        ttk.Checkbutton(form, text="Allow an unverified mounted drive (only if your USB has no label or serial)",
+                        variable=self.unverified_var).grid(row=3, column=1, columnspan=2, sticky="w", pady=(self.px(4), self.px(8)))
         form.columnconfigure(1, weight=1)
-
         adv_buttons = ttk.Frame(form)
-        adv_buttons.grid(row=4, column=1, sticky="w", pady=(4, 0))
+        adv_buttons.grid(row=4, column=1, columnspan=2, sticky="w", pady=(self.px(4), 0))
         ttk.Button(adv_buttons, text="Save manual settings", command=self._save_storage_settings).pack(side="left")
-        ttk.Button(adv_buttons, text="Create / verify vault folders", command=self._initialize_vault).pack(side="left", padx=8)
+        ttk.Button(adv_buttons, text="Create / verify vault folders", command=self._initialize_vault).pack(side="left", padx=self.px(8))
+        self._apply_advanced_storage()
         self._scan_candidates()
 
+    def _toggle_advanced_storage(self) -> None:
+        self._advanced_storage_open = not self._advanced_storage_open
+        self._apply_advanced_storage()
+
+    def _apply_advanced_storage(self) -> None:
+        header = self._advanced_body.header  # type: ignore[attr-defined]
+        if self._advanced_storage_open:
+            header.pack_configure(pady=(self.px(12), 0))
+            self._advanced_body.pack(fill="both", expand=True)
+            self._advanced_toggle_var.set("Hide")
+        else:
+            self._advanced_body.pack_forget()
+            header.pack_configure(pady=(self.px(12), self.px(12)))
+            self._advanced_toggle_var.set("Show")
+
     def _build_evidence(self) -> None:
-        filter_row = ttk.Frame(self.evidence_tab)
-        filter_row.pack(fill="x", pady=(0, 10))
-        ttk.Label(filter_row, text="Filter:").pack(side="left")
+        tab = self.evidence_tab
+        top_row = ttk.Frame(tab, style="Page.TFrame")
+        top_row.pack(fill="x", pady=(0, self.px(8)))
+        self.event_count_var = tk.StringVar(value="Loading events...")
+        tk.Label(top_row, textvariable=self.event_count_var, bg=self.p.bg, fg=self.p.text, font=F(11, "bold")).pack(side="left")
+        ttk.Button(top_row, text="Open Vault", command=self._open_vault).pack(side="right")
+        ttk.Button(top_row, text="Send Test Alert", style="Accent.TButton", command=self._send_test_alert).pack(side="right", padx=(0, self.px(8)))
+
+        filters = ttk.Frame(tab, style="Page.TFrame")
+        filters.pack(fill="x", pady=(0, self.px(10)))
+        ttk.Label(filters, text="Show", style="Page.TLabel").pack(side="left")
         self.event_filter_var = tk.StringVar(value="All Events")
         self._filter_map: dict[str, str] = {"All Events": "ALL"}
-        for code in (
-            "LOGIN_FAILED",
-            "EVENT_BURST_SUMMARY",
-            "LOGIN_SUCCEEDED",
-            "SESSION_UNLOCKED",
-            "SESSION_LOCKED",
-            "USB_STORAGE_CONNECTED",
-            "USB_STORAGE_DISCONNECTED",
-            "EXTERNAL_MOUNT_ADDED",
-            "EXTERNAL_MOUNT_REMOVED",
-            "TEST_CAMERA_CAPTURE",
-            "TEST_ALERT",
-        ):
+        for code in EVIDENCE_FILTER_CODES:
             self._filter_map[friendly_event_name(code)] = code
-        self.event_filter = ttk.Combobox(
-            filter_row,
-            textvariable=self.event_filter_var,
-            state="readonly",
-            width=24,
-            values=list(self._filter_map.keys()),
-        )
-        self.event_filter.pack(side="left", padx=(6, 12))
+        self.event_filter = ttk.Combobox(filters, textvariable=self.event_filter_var, state="readonly", width=20,
+                                         values=list(self._filter_map.keys()))
+        self.event_filter.pack(side="left", padx=(self.px(6), self.px(14)))
         self.event_filter.bind("<<ComboboxSelected>>", lambda _event: self._render_events())
-
-        ttk.Label(filter_row, text="Date:").pack(side="left")
+        # Buttons are packed first so they keep their size when space runs out.
+        ttk.Button(filters, text="Clear", width=7, command=self._clear_filters).pack(side="right")
+        ttk.Button(filters, text="Apply", width=7, command=self._render_events).pack(side="right", padx=(self.px(8), self.px(4)))
+        ttk.Label(filters, text="Date", style="Page.TLabel").pack(side="left")
         self.date_filter_var = tk.StringVar(value="")
-        date_entry = ttk.Entry(filter_row, textvariable=self.date_filter_var, width=12)
-        date_entry.pack(side="left", padx=6)
+        date_entry = ttk.Entry(filters, textvariable=self.date_filter_var, width=11)
+        date_entry.pack(side="left", padx=(self.px(6), self.px(6)))
         date_entry.bind("<Return>", lambda _event: self._render_events())
-        ttk.Button(filter_row, text="Apply", command=self._render_events).pack(side="left", padx=3)
-        ttk.Button(filter_row, text="Clear", command=self._clear_filters).pack(side="left", padx=3)
-        ttk.Button(filter_row, text="Open vault folder", command=self._open_vault).pack(side="right")
-        ttk.Button(filter_row, text="Send Test Alert", command=self._send_test_alert).pack(side="right", padx=(0, 8))
+        ttk.Label(filters, text="YYYY-MM-DD", style="PageSub.TLabel").pack(side="left")
 
-        table_frame = ttk.Frame(self.evidence_tab)
+        table_card = tk.Frame(tab, bg=self.p.surface, highlightthickness=1, highlightbackground=self.p.border)
+        table_card.pack(fill="both", expand=True)
+        table_frame = ttk.Frame(table_card)
         table_frame.pack(fill="both", expand=True)
         columns = ("timestamp", "event_type", "username", "camera", "risk")
-        self.events_tree = ttk.Treeview(table_frame, columns=columns, show="headings", selectmode="browse", height=12)
-        headings = {
-            "timestamp": "Time (UTC)",
-            "event_type": "What Happened",
-            "username": "Account",
-            "camera": "Camera",
-            "risk": "Risk Flags",
-        }
-        widths = {"timestamp": 165, "event_type": 200, "username": 110, "camera": 155, "risk": 200}
+        self.events_tree = ttk.Treeview(table_frame, columns=columns, show="headings", selectmode="browse", height=6)
+        headings = {"timestamp": "Time (local)", "event_type": "What Happened", "username": "Account",
+                    "camera": "Camera", "risk": "Risk Flags"}
+        widths = {"timestamp": 150, "event_type": 200, "username": 110, "camera": 170, "risk": 190}
         for column in columns:
             self.events_tree.heading(column, text=headings[column])
-            self.events_tree.column(column, width=widths[column], stretch=column in {"risk", "event_type"})
+            self.events_tree.column(column, width=self.px(widths[column]), stretch=column in {"risk", "event_type"})
+        self._configure_row_tags(self.events_tree)
         scroll = ttk.Scrollbar(table_frame, orient="vertical", command=self.events_tree.yview)
         self.events_tree.configure(yscrollcommand=scroll.set)
         self.events_tree.pack(side="left", fill="both", expand=True)
         scroll.pack(side="right", fill="y")
         self.events_tree.bind("<<TreeviewSelect>>", self._on_select_event)
+        self.events_tree.bind("<Double-Button-1>", lambda _event: self._open_selected_capture())
+        self.events_empty = self._empty_state(table_frame, "")
+        legend = ttk.Frame(tab, style="Page.TFrame")
+        legend.pack(fill="x", pady=(self.px(6), 0))
+        for tone, text in (("bad", "Risk flagged"), ("warn", "Wrong password")):
+            tk.Label(legend, text="  ", bg=self.p.tone_bg(tone), highlightthickness=1, highlightbackground=self.p.border).pack(side="left")
+            ttk.Label(legend, text=text, style="PageSub.TLabel").pack(side="left", padx=(self.px(4), self.px(14)))
+        ttk.Label(legend, text=f"{PHOTO_MARK} photo saved (double-click the row to open it)", style="PageSub.TLabel").pack(side="left")
 
-        details_frame = ttk.LabelFrame(self.evidence_tab, text="Selected Event Details", padding=10)
-        details_frame.pack(fill="x", pady=(10, 0))
-        content = ttk.Frame(details_frame)
-        content.pack(fill="x")
-        self.event_detail = tk.Text(
-            content,
-            height=8,
-            wrap="word",
-            state="disabled",
-            font=("Segoe UI", 9),
-            relief="flat",
-            bg="#ffffff",
-        )
-        self.event_detail.pack(side="left", fill="both", expand=True, padx=(0, 12))
-        self.preview_label = ttk.Label(
-            content,
-            text="Select an event with a photo\nto preview it here.\n(Double-click to open)",
-            width=30,
-            anchor="center",
-            justify="center",
-            relief="solid",
-        )
-        self.preview_label.pack(side="right", fill="y", ipadx=8, ipady=8)
-        self.preview_label.bind("<Double-Button-1>", lambda _event: self._open_selected_capture())
-
-        detail_buttons = ttk.Frame(details_frame)
-        detail_buttons.pack(fill="x", pady=(8, 0))
-        ttk.Button(detail_buttons, text="Open selected photo", command=self._open_selected_capture).pack(side="left")
-        ttk.Button(detail_buttons, text="Refresh", command=self._refresh_events).pack(side="left", padx=8)
+        details, details_header = self._section(tab, "Selected event", pady=(self.px(10), 0))
         self.show_raw_json_var = tk.BooleanVar(value=False)
-        ttk.Checkbutton(
-            detail_buttons,
-            text="Show raw JSON",
-            variable=self.show_raw_json_var,
-            command=self._on_select_event,
-        ).pack(side="left", padx=8)
-        self.event_count_var = tk.StringVar(value="No events yet. Click 'Send Test Alert' to verify logging.")
-        ttk.Label(detail_buttons, textvariable=self.event_count_var, style="Sub.TLabel").pack(side="right")
+        ttk.Checkbutton(details_header, text="Show raw JSON", variable=self.show_raw_json_var,
+                        command=self._on_select_event).pack(side="right")
+        content = ttk.Frame(details)
+        content.pack(fill="x")
+        self.event_detail = self._text_widget(content, height=7)
+        self.event_detail.pack(side="left", fill="both", expand=True, padx=(0, self.px(12)))
+        preview_box = tk.Frame(content, bg=self.p.surface_alt, highlightthickness=1, highlightbackground=self.p.border,
+                               width=self.px(250), height=self.px(160))
+        preview_box.pack(side="right", fill="y")
+        preview_box.pack_propagate(False)
+        self.preview_label = tk.Label(preview_box, text="Select an event with a photo\nto preview it here.",
+                                      bg=self.p.surface_alt, fg=self.p.text_subtle, font=F(9), justify="center")
+        self.preview_label.pack(fill="both", expand=True)
+        self.preview_label.bind("<Double-Button-1>", lambda _event: self._open_selected_capture())
+        detail_buttons = ttk.Frame(details)
+        detail_buttons.pack(fill="x", pady=(self.px(8), 0))
+        ttk.Button(detail_buttons, text="Open selected photo", command=self._open_selected_capture).pack(side="left")
+        ttk.Button(detail_buttons, text="Refresh", command=self._refresh_events).pack(side="left", padx=self.px(8))
+        self._show_detail_placeholder()
+
+    def _show_detail_placeholder(self) -> None:
+        self._set_text(self.event_detail, "Select an event above to see what happened, when, and whether a photo was taken.",
+                       muted=True, color=self.p.text_subtle)
 
     def _build_protection(self) -> None:
-        cards = ttk.Frame(self.protection_tab)
-        cards.pack(fill="x", pady=(0, 12))
+        tab = self.protection_tab
+        cards = ttk.Frame(tab, style="Page.TFrame")
+        cards.pack(fill="x", pady=(0, self.px(12)))
         self.prot_card_vars: dict[str, tk.StringVar] = {}
-        self.prot_card_labels: dict[str, ttk.Label] = {}
-        for idx, (key, title) in enumerate([
-            ("edition", "System & Edition"),
-            ("encryption", "Disk Encryption"),
-            ("tpm", "TPM Security Chip"),
-            ("secure_boot", "Secure Boot"),
-        ]):
+        self.prot_card_labels: dict[str, tk.Label] = {}
+        frames = []
+        for key, title in (("edition", "System & Edition"), ("encryption", "Disk Encryption"),
+                           ("tpm", "TPM Security Chip"), ("secure_boot", "Secure Boot")):
             var = tk.StringVar(value="Checking...")
             card, lbl = self._card(cards, title, var)
-            padx = (0, 8) if idx == 0 else (8, 0) if idx == 3 else 4
-            card.pack(side="left", fill="both", expand=True, padx=padx)
+            frames.append(card)
             self.prot_card_vars[key] = var
             self.prot_card_labels[key] = lbl
+        self._card_row(cards, frames)
 
-        next_box = ttk.LabelFrame(self.protection_tab, text="What This Means & Recommended Next Step", padding=12)
-        next_box.pack(fill="x", pady=(0, 12))
+        next_box, _ = self._section(tab, "What this means")
         self.protection_next_var = tk.StringVar(value="Running read-only hardware and OS checks...")
-        ttk.Label(next_box, textvariable=self.protection_next_var, wraplength=840, justify="left").pack(anchor="w")
-
-        row = ttk.Frame(self.protection_tab)
-        row.pack(fill="x", pady=(0, 10))
+        ttk.Label(next_box, textvariable=self.protection_next_var, wraplength=self.px(820), justify="left").pack(anchor="w")
+        row = ttk.Frame(next_box)
+        row.pack(fill="x", pady=(self.px(10), 0))
         ttk.Button(row, text="Refresh checks", command=self._refresh_protection).pack(side="left")
         self.relaunch_admin_button = ttk.Button(row, text="Relaunch as Administrator", command=self._relaunch_as_admin)
-        if os.name == "nt":
-            self.relaunch_admin_button.pack(side="left", padx=(8, 0))
         self.bitlocker_button = ttk.Button(row, text="Guided BitLocker Setup...", style="Accent.TButton", command=self._start_bitlocker)
-        self.bitlocker_button.pack(side="left", padx=8)
-        ttk.Button(row, text="Manual BIOS / UEFI Checklist", command=self._show_boot_checklist).pack(side="left", padx=4)
+        if os.name == "nt":
+            self.relaunch_admin_button.pack(side="left", padx=(self.px(8), 0))
+            self.bitlocker_button.pack(side="left", padx=self.px(8))
+        ttk.Button(row, text="Manual BIOS / UEFI Checklist", command=self._show_boot_checklist).pack(side="left", padx=self.px(8))
 
-        report_box = ttk.LabelFrame(self.protection_tab, text="Full Read-Only Hardware Report", padding=12)
-        report_box.pack(fill="both", expand=True)
-        self.protection_report = tk.Text(report_box, wrap="word", height=12, state="disabled", font=("Consolas", 9), relief="flat", bg="#ffffff")
+        report_box, _ = self._section(tab, "Full read-only hardware report", expand=True, pady=(0, 0))
+        self.protection_report = self._text_widget(report_box, height=10, mono=True)
         self.protection_report.pack(fill="both", expand=True)
+        self._set_text(self.protection_report, "Checking this laptop...", muted=True, color=self.p.text_subtle)
 
     def _build_updates(self) -> None:
-        cards = ttk.Frame(self.updates_tab)
-        cards.pack(fill="x", pady=(0, 14))
+        tab = self.updates_tab
+        cards = ttk.Frame(tab, style="Page.TFrame")
+        cards.pack(fill="x", pady=(0, self.px(12)))
         self.current_version_var = tk.StringVar(value=f"v{__version__}")
-        self.latest_version_var = tk.StringVar(value="Checking...")
+        self.latest_version_var = tk.StringVar(value="Not checked yet")
         self.install_mode_var = tk.StringVar(value="Standalone app (.exe)" if is_frozen_executable() else "Python package")
         u1, _ = self._card(cards, "Installed Version", self.current_version_var)
         u2, self.latest_version_lbl = self._card(cards, "Latest GitHub Release", self.latest_version_var)
         u3, _ = self._card(cards, "Install Type", self.install_mode_var)
-        u1.pack(side="left", fill="both", expand=True, padx=(0, 8))
-        u2.pack(side="left", fill="both", expand=True, padx=4)
-        u3.pack(side="left", fill="both", expand=True, padx=(8, 0))
+        self._card_row(cards, [u1, u2, u3])
 
-        action_row = ttk.Frame(self.updates_tab)
-        action_row.pack(fill="x", pady=(0, 10))
+        action_box, _ = self._section(tab, "Check and install")
+        action_row = ttk.Frame(action_box)
+        action_row.pack(fill="x")
         self.check_update_button = ttk.Button(action_row, text="Check for updates", command=self._check_updates)
         self.check_update_button.pack(side="left")
-        self.install_update_button = ttk.Button(
-            action_row,
-            text="Download & install verified update",
-            style="Accent.TButton",
-            command=self._install_update,
-            state="disabled",
-        )
-        self.install_update_button.pack(side="left", padx=8)
-        ttk.Button(action_row, text="Open Releases Hub", command=lambda: webbrowser.open(PAGES_URL)).pack(side="right")
-        ttk.Button(action_row, text="Open GitHub Releases", command=lambda: webbrowser.open(RELEASES_PAGE_URL)).pack(side="right", padx=(0, 8))
+        self.install_update_button = ttk.Button(action_row, text="Download & install verified update", style="Accent.TButton",
+                                                command=self._install_update, state="disabled")
+        self.install_update_button.pack(side="left", padx=self.px(8))
+        ttk.Button(action_row, text="Releases Hub", command=lambda: webbrowser.open(PAGES_URL)).pack(side="right")
+        ttk.Button(action_row, text="GitHub Releases", command=lambda: webbrowser.open(RELEASES_PAGE_URL)).pack(side="right", padx=(0, self.px(8)))
+        self.update_status_var = tk.StringVar(value="TripWire checks GitHub for a new release shortly after it starts.")
+        ttk.Label(action_box, textvariable=self.update_status_var, wraplength=self.px(820), justify="left").pack(anchor="w", pady=(self.px(10), 0))
 
-        self.update_status_var = tk.StringVar(value="Checking GitHub Releases and SHA-256 checksums...")
-        ttk.Label(self.updates_tab, textvariable=self.update_status_var, wraplength=840).pack(anchor="w", pady=(0, 10))
-
-        notes_box = ttk.LabelFrame(self.updates_tab, text="Release Notes & SHA-256 Manifest", padding=12)
-        notes_box.pack(fill="both", expand=True)
-        self.update_details = tk.Text(notes_box, wrap="word", height=14, state="disabled", font=("Consolas", 9), relief="flat", bg="#ffffff")
+        notes_box, _ = self._section(tab, "Release notes and SHA-256 manifest", expand=True, pady=(0, 0))
+        self.update_details = self._text_widget(notes_box, height=12, mono=True)
         self.update_details.pack(fill="both", expand=True)
-
-    def _set_card_tone(self, label: ttk.Label, tone: str) -> None:
-        label.configure(foreground=self.TONE_COLORS.get(tone, self.TONE_COLORS["neutral"]))
-
-    def _set_badge(self, key: str, done: bool) -> None:
-        badge = self._step_badges.get(key)
-        if not badge:
-            return
-        if done:
-            badge.configure(text="DONE", background="#dcfce7", foreground="#166534")
-        else:
-            badge.configure(text="TODO", background="#fef3c7", foreground="#92400e")
+        self._set_text(self.update_details, "Release notes and checksums appear here after TripWire checks GitHub for updates.",
+                       muted=True, color=self.p.text_subtle)
 
     def _set_update_details(self, text: str) -> None:
-        self.update_details.configure(state="normal")
-        self.update_details.delete("1.0", "end")
-        self.update_details.insert("1.0", text)
-        self.update_details.configure(state="disabled")
+        self._set_text(self.update_details, text)
 
     def _silent_update_check(self) -> None:
         if self._update_busy:
@@ -1227,7 +1776,7 @@ class TripWireApp:
         self._update_busy = True
         self.check_update_button.configure(state="disabled")
         self.install_update_button.configure(state="disabled")
-        dialog = UpdateProgressDialog(self.root, result, asset, on_restart=self._finish_update_and_exit)
+        dialog = UpdateProgressDialog(self.root, result, asset, on_restart=self._finish_update_and_exit, palette=self.p, scale=self.scale)
 
         def on_progress(downloaded: int, total: int) -> None:
             self.root.after(0, lambda d=downloaded, t=total: dialog.update_progress(d, t))
@@ -1315,12 +1864,14 @@ class TripWireApp:
             self._last_status = snapshot["status"]
         if "records" in snapshot:
             self._last_records = snapshot["records"]
+            self._records_loaded = True
         self._agent_lock_held = bool(snapshot.get("lock_held"))
         self._agent_heartbeat = snapshot.get("heartbeat")
         self._refresh_storage()
         self._refresh_agent_status()
         if "records_error" in snapshot:
-            self.event_count_var.set(f"Could not read evidence records: {snapshot['records_error']}")
+            self.event_count_var.set("Could not read evidence records")
+            self._show_events_empty(f"Could not read evidence records:\n{snapshot['records_error']}")
         else:
             self._render_events()
         self._update_overview()
@@ -1334,6 +1885,11 @@ class TripWireApp:
         self.storage = VaultStorage(self.config.storage, self.state_dir)
 
     def _save_rules_settings(self) -> None:
+        errors = self._rules_errors()
+        if errors:
+            self._on_rules_changed()
+            messagebox.showerror("Fix these settings first", "\n".join(sorted(set(errors.values()))), parent=self.root)
+            return
         try:
             selected_triggers = [code for code, var in self.trigger_vars.items() if var.get()]
             if not selected_triggers:
@@ -1358,8 +1914,11 @@ class TripWireApp:
             self.config.monitors.linux_external_mounts = bool(self.mon_lin_mnt_var.get())
 
             self._save_config()
-            self.rules_status_var.set("Saved! Restart the agent if it is running to apply new timings.")
-            self.top_status.set("Rules & camera settings saved")
+            self._rules_snapshot = self._rules_values()
+            self._rules_saved_message = ("Saved. Restart the agent to apply the new settings."
+                                         if self._agent_running() else "Saved.")
+            self._on_rules_changed()
+            self._set_top_status("Rules & camera settings saved", "ok")
             self._update_overview()
         except Exception as exc:
             messagebox.showerror("Invalid settings", str(exc), parent=self.root)
@@ -1389,25 +1948,58 @@ class TripWireApp:
             self._set_card_tone(self.protection_card_lbl, enc_tone)
             prot_done = enc_tone == "ok"
 
-        self._set_badge("vault", status.available)
-        self._set_badge("camera", self.config.camera.enabled)
-        self._set_badge("agent", running)
-        self._set_badge("protection", prot_done)
+        done = {"vault": status.available, "camera": self.config.camera.enabled, "agent": running, "protection": prot_done}
+        for key, value in done.items():
+            self._set_badge(key, value)
+        complete = all(done.values())
+        self.checklist_summary_var.set("All done" if complete else f"{sum(done.values())} of {len(done)} done")
+        self.checklist_summary_lbl.configure(fg=self.p.ok if complete else self.p.warn)
+        body = self._checklist_body
+        header = body.header  # type: ignore[attr-defined]
+        if complete and body.winfo_manager():
+            body.pack_forget()
+            header.pack_configure(pady=(self.px(12), self.px(12)))
+        elif not complete and not body.winfo_manager():
+            header.pack_configure(pady=(self.px(12), 0))
+            body.pack(fill="both", expand=True)
 
         if status.available:
-            self.top_status.set(f"USB Vault Ready ({status.free_mb:.0f} MB free)" if status.free_mb is not None else "USB Vault Ready")
+            free = f" ({status.free_mb:.0f} MB free)" if status.free_mb is not None else ""
+            self._set_top_status(f"USB vault ready{free}", "ok")
         else:
-            self.top_status.set("USB Vault not connected")
+            self._set_top_status("USB vault not connected", "warn")
 
-        agent_state = "Agent running" if running else "Agent stopped"
-        vault_state = "USB vault ready" if status.available else "Local queue active"
-        self.sidebar_status_var.set(f"{agent_state}\n{vault_state}")
+        if running and warnings:
+            self._set_dot("agent", "Agent running with warnings", "warn")
+        else:
+            self._set_dot("agent", "Agent running" if running else "Agent stopped", "ok" if running else "warn")
+        self._set_dot("vault", "USB vault ready" if status.available else "Saving to local queue", "ok" if status.available else "warn")
 
-        system = platform.system()
+        system = {"Darwin": "macOS"}.get(platform.system(), platform.system())
         triggers_text = ", ".join(friendly_event_name(t) for t in self.config.camera.capture_on) or "None"
+        camera_text = f"photos on {triggers_text}" if self.config.camera.enabled else "photos off"
         self.coverage_var.set(
-            f"Host OS: {system}  |  Photo triggers: {triggers_text}  |  Photo cooldown: {self.config.agent.capture_cooldown_seconds}s  |  Quiet hours: {self.config.agent.off_hours_start} to {self.config.agent.off_hours_end}"
+            f"{system}  |  {camera_text}  |  {self.config.agent.capture_cooldown_seconds}s between photos  |  "
+            f"off-hours {self.config.agent.off_hours_start} to {self.config.agent.off_hours_end}"
         )
+        self._render_recent_activity()
+
+    def _render_recent_activity(self) -> None:
+        if not hasattr(self, "recent_tree"):
+            return
+        tree = self.recent_tree
+        tree.delete(*tree.get_children())
+        rows = recent_activity_rows(self._last_records)
+        for row_id, values, tone in rows:
+            if not tree.exists(row_id):
+                tree.insert("", "end", iid=row_id, values=values, tags=(tone,) if tone else ())
+        empty = not rows and self._records_loaded
+        if empty and not self.recent_empty.winfo_manager():
+            tree.pack_forget()
+            self.recent_empty.pack(fill="both", expand=True, pady=self.px(10))
+        elif not empty and self.recent_empty.winfo_manager():
+            self.recent_empty.pack_forget()
+            tree.pack(fill="both", expand=True)
 
     def _agent_running(self) -> bool:
         """True if this window's agent or any other agent for this user is running."""
@@ -1427,8 +2019,14 @@ class TripWireApp:
             self._close_agent_log_handle()
         own = self.agent_process is not None
         running = self._agent_running()
-        self.start_button.configure(state="disabled" if running else "normal")
-        self.stop_button.configure(state="normal" if running else "disabled")
+        # One primary button: Start while stopped, Stop while running.
+        show, hide = (self.stop_button, self.start_button) if running else (self.start_button, self.stop_button)
+        if hide.winfo_manager():
+            hide.pack_forget()
+        if not show.winfo_manager():
+            show.pack(side="left", padx=(0, self.px(8)), before=self._agent_button_anchor)
+        if self._stop_deadline is None:
+            self.stop_button.configure(state="normal", text="Stop agent")
         if own:
             message = f"Agent is running quietly in the background (PID {self.agent_process.pid})."
         elif running:
@@ -1440,10 +2038,11 @@ class TripWireApp:
         elif exited_code is not None:
             message = f"Agent exited (code {exited_code}). Click 'Open agent log' to see permission or monitor details."
         else:
-            message = "Agent is stopped. Click 'Start agent' to begin monitoring this session, or click 'Auto-start at sign-in' on Windows."
+            message = "The agent is stopped. Click 'Start agent' to begin monitoring" + (
+                ", or set it to start automatically when you sign in." if os.name == "nt" else ".")
         warnings = self._agent_warnings() if running else {}
         if warnings:
-            message += "\n\nWarning: " + " | ".join(f"{name}: {text}" for name, text in warnings.items())
+            message += "\n\nWarning: " + "\n".join(f"{name}: {text}" for name, text in warnings.items())
         self.agent_status_var.set(message)
         self._refresh_agent_log()
 
@@ -1526,7 +2125,7 @@ class TripWireApp:
         except OSError as exc:
             messagebox.showerror("Could not stop agent", str(exc), parent=self.root)
             return
-        self.stop_button.configure(state="disabled")
+        self.stop_button.configure(state="disabled", text="Stopping...")
         self.agent_status_var.set("Stopping agent...")
         self._stop_deadline = time.monotonic() + 8.0
         self.root.after(500, self._check_agent_stopped)
@@ -1616,23 +2215,28 @@ class TripWireApp:
         """Reload evidence records in the background (Refresh button and after writes)."""
         self._request_refresh()
 
+    def _show_events_empty(self, text: str | None) -> None:
+        if text:
+            self.events_empty.configure(text=text)
+            self.events_empty.place(relx=0.5, rely=0.45, anchor="center")
+        else:
+            self.events_empty.place_forget()
+
     def _render_events(self) -> None:
         if not hasattr(self, "events_tree"):
             return
         records = self._last_records
-        selected_filter_label = self.event_filter_var.get() if hasattr(self, "event_filter_var") else "All Events"
-        event_filter = self._filter_map.get(selected_filter_label, "ALL")
-        date_filter = self.date_filter_var.get().strip() if hasattr(self, "date_filter_var") else ""
+        event_filter = self._filter_map.get(self.event_filter_var.get(), "ALL")
+        date_filter = self.date_filter_var.get().strip()
         if date_filter:
             try:
                 datetime.strptime(date_filter, "%Y-%m-%d")
             except ValueError:
-                self.event_count_var.set("Date filter must be YYYY-MM-DD")
+                self.event_count_var.set("Date must be YYYY-MM-DD")
                 return
         previous_selection = self.events_tree.selection()
         wanted = self._select_after_refresh or (previous_selection[0] if previous_selection else None)
-        for item in self.events_tree.get_children():
-            self.events_tree.delete(item)
+        self.events_tree.delete(*self.events_tree.get_children())
         self._events_by_id = {}
         shown = 0
         for record in records:
@@ -1640,18 +2244,19 @@ class TripWireApp:
             timestamp = str(record.get("timestamp", ""))
             if event_filter != "ALL" and event_type != event_filter:
                 continue
-            if date_filter and not timestamp.startswith(date_filter):
+            if date_filter and not format_local_time(timestamp).startswith(date_filter):
                 continue
             event_id = str(record.get("event_id") or f"row-{shown}")
             if event_id in self._events_by_id:
                 continue
             self._events_by_id[event_id] = record
-            self.events_tree.insert("", "end", iid=event_id, values=(
-                timestamp.replace("T", " ").replace("Z", " UTC"),
+            tone = event_row_tone(record)
+            self.events_tree.insert("", "end", iid=event_id, tags=(tone,) if tone else (), values=(
+                format_local_time(timestamp),
                 friendly_event_name(event_type),
                 record.get("username") or "-",
-                friendly_camera_status(record.get("camera_status")),
-                friendly_risk_flags(record.get("risk_flags")),
+                camera_cell(record),
+                friendly_risk_flags(record.get("risk_flags")) if record.get("risk_flags") else "-",
             ))
             shown += 1
         if wanted and wanted in self._events_by_id:
@@ -1660,10 +2265,24 @@ class TripWireApp:
                 self.events_tree.see(wanted)
                 self._on_select_event()
             self._select_after_refresh = None
-        if shown == 0:
-            self.event_count_var.set("No matching events yet. Click 'Send Test Alert' to verify logging.")
+        elif previous_selection and not self.events_tree.selection():
+            self._show_detail_placeholder()
+        filtered = event_filter != "ALL" or bool(date_filter)
+        if shown:
+            self._show_events_empty(None)
+            self.event_count_var.set(f"{shown} event{'s' if shown != 1 else ''}" + (" match" if filtered else ""))
+        elif not self._records_loaded:
+            self._show_events_empty(None)
+            self.event_count_var.set("Loading events...")
+        elif filtered:
+            self._show_events_empty("No events match these filters.\nClick Clear to show everything.")
+            self.event_count_var.set("0 events")
         else:
-            self.event_count_var.set(f"Showing {shown} event(s). Saved on USB vault when connected, otherwise queued locally.")
+            self._show_events_empty(
+                "No events recorded yet.\n\nEvents appear here when the agent sees a login, an unlock or a drive change. "
+                "Click Send Test Alert to check that logging works."
+            )
+            self.event_count_var.set("0 events")
 
     def _clear_filters(self) -> None:
         self.event_filter_var.set("All Events")
@@ -1695,27 +2314,24 @@ class TripWireApp:
             return
         if self.show_raw_json_var.get():
             text = json.dumps(record, indent=2, ensure_ascii=False, default=str)
-            self.event_detail.configure(font=("Consolas", 9))
+            self.event_detail.configure(font=M(9))
         else:
             text = format_event_summary(record)
-            self.event_detail.configure(font=("Segoe UI", 9))
-        self.event_detail.configure(state="normal")
-        self.event_detail.delete("1.0", "end")
-        self.event_detail.insert("1.0", text)
-        self.event_detail.configure(state="disabled")
+            self.event_detail.configure(font=M(9))
+        self._set_text(self.event_detail, text)
         self._show_preview(record)
 
     def _show_preview(self, record: dict[str, Any]) -> None:
         path = self.storage.resolve_capture(record.get("file_path"))
         if not path:
-            self.preview_label.configure(text="No photo saved\nfor this event.", image="")
+            self.preview_label.configure(text="No photo saved\nfor this event.", image="", fg=self.p.text_subtle)
             self._preview_image = None
             return
         try:
             from PIL import Image, ImageTk  # type: ignore[import-not-found]
 
             image = Image.open(path)
-            image.thumbnail((240, 155))
+            image.thumbnail((self.px(240), self.px(150)))
             self._preview_image = ImageTk.PhotoImage(image)
             self.preview_label.configure(image=self._preview_image, text="")
         except ImportError:
@@ -1791,7 +2407,7 @@ class TripWireApp:
             if not self.mount_path_var.get().strip():
                 self._select_candidate()
         else:
-            self.candidate_var.set("No external USB drives detected - plug one in and click Rescan")
+            self.candidate_var.set("No external USB drives found. Plug one in and click Rescan drives.")
 
     def _select_candidate(self, _event=None) -> None:
         selection = self.candidate_combo.current()
@@ -1863,14 +2479,16 @@ class TripWireApp:
         if status.available:
             free = f" ({status.free_mb:.1f} MB free)" if status.free_mb is not None else ""
             self.storage_status_var.set(
-                f"READY - {status.reason}\nDrive: {status.mount_path}{free}\nVault folder: {status.vault_path}\nLabel: {status.label or 'not reported'}  |  ID: {status.uuid or 'not reported'}"
+                f"Ready: {status.reason}\nDrive: {status.mount_path}{free}\nVault folder: {status.vault_path}\n"
+                f"Label: {status.label or 'not reported'}  |  ID: {status.uuid or 'not reported'}"
             )
-            self.storage_status_label.configure(foreground="#15803d")
+            self.storage_status_label.configure(fg=self.p.ok)
         else:
             self.storage_status_var.set(
-                f"NOT CONNECTED - {status.reason}\nEvents are safely queued locally at: {self.storage.pending_path}\nPhotos are skipped while disconnected unless local fallback is turned on in Rules & Camera."
+                f"Not connected: {status.reason}\nEvents are kept safely on this laptop at {self.storage.pending_path} "
+                "until the vault is connected.\nPhotos are skipped while it is unplugged, unless you allow local photos in Rules & Camera."
             )
-            self.storage_status_label.configure(foreground="#b45309")
+            self.storage_status_label.configure(fg=self.p.warn)
 
     def _test_storage(self) -> None:
         status = self.storage.status()
@@ -1912,7 +2530,7 @@ class TripWireApp:
         except Exception:
             dev_idx = self.config.camera.device_index
         storage = self.storage
-        self.top_status.set("Testing webcam...")
+        self._set_top_status("Testing webcam...", "info")
 
         def worker() -> None:
             # Opening a camera can take several seconds; keep the window responsive.
@@ -1993,8 +2611,12 @@ class TripWireApp:
         self._protection_busy = False
         if not self.root.winfo_exists():
             return
+        self.profile = profile
+        self._render_protection(profile, error)
+        self._update_overview()
+
+    def _render_protection(self, profile: HostProtectionProfile | None, error: str | None) -> None:
         if profile is not None:
-            self.profile = profile
             report = profile.summary()
             can_enable = (
                 profile.os_name == "Windows"
@@ -2010,18 +2632,13 @@ class TripWireApp:
                     self.prot_card_vars[key].set(text)
                     self._set_card_tone(self.prot_card_labels[key], tone)
             self.protection_next_var.set(protection_next_step_text(profile, can_enable))
-            if os.name == "nt" and hasattr(self, "relaunch_admin_button"):
+            if os.name == "nt":
                 self.relaunch_admin_button.configure(state="disabled" if profile.administrator else "normal")
         else:
-            self.profile = None
             self.bitlocker_button.configure(state="disabled")
             self.protection_next_var.set("Hardware checks failed; BitLocker setup stays disabled until checks succeed.")
             report = f"Could not inspect this laptop: {error}"
-        self.protection_report.configure(state="normal")
-        self.protection_report.delete("1.0", "end")
-        self.protection_report.insert("1.0", report)
-        self.protection_report.configure(state="disabled")
-        self._update_overview()
+        self._set_text(self.protection_report, report)
 
     def _start_bitlocker(self) -> None:
         if os.name != "nt":
@@ -2095,6 +2712,7 @@ class TripWireApp:
 
 def run_app(config_path: str | Path | None = None) -> None:
     """Start the desktop companion."""
+    enable_dpi_awareness()
     try:
         root = tk.Tk()
     except tk.TclError as exc:

@@ -26,12 +26,14 @@ The background agent handles low-overhead event polling and structured evidence 
   - Rate-limited, opt-in webcam evidence capture via optional OpenCV. Failed events are always logged even when the camera is disabled, busy, covered, or unavailable.
   - Verified external vault layout (`TripWire_Vault/`) with JSONL, CSV, and per-event JSON records, plus a local metadata-only fallback queue when the external drive is disconnected.
 - **Desktop Companion App (`TripWire OS`):**
-  - **Overview:** guided 4-step Quick Setup Checklist, color-coded status cards, session agent controls, Windows auto-start at sign-in task controls, and automatic startup update notifications.
-  - **Rules & Camera:** visual checkboxes for photo capture triggers (`LOGIN_FAILED`, `SESSION_UNLOCKED`, `LOGIN_SUCCEEDED`, `USB_STORAGE_CONNECTED`), webcam device index selector, off-hours schedule, photo cooldown, local fallback toggle, active monitor toggles, and one-click webcam testing.
-  - **Storage:** one-click "Use Selected Drive & Set Up Vault" workflow for detected USB/external drives, live vault status, write test, and auto-filled volume identity checks.
-  - **Evidence:** plain-English event names (`Wrong Password Attempt`, `USB Drive Connected`, `Screen Unlocked`), date/type filtering, "Send Test Alert" verification button, human-readable event summary with optional raw JSON toggle, and double-click photo preview.
+  - **Overview:** guided 4-step Quick Setup Checklist (it folds away once everything is done), color-coded status cards, one Start or Stop button for the agent, Windows auto-start at sign-in task controls, a Recent activity list, and automatic startup update notifications.
+  - **Rules & Camera:** visual checkboxes for photo capture triggers (`LOGIN_FAILED`, `SESSION_UNLOCKED`, `LOGIN_SUCCEEDED`, `USB_STORAGE_CONNECTED`), webcam device number, off-hours schedule, photo cooldown, local fallback toggle, monitor toggles with a short explanation of each, and one-click webcam testing. Fields are checked as you type, and the Save button shows when there are unsaved changes.
+  - **Storage:** one-click "Use Selected Drive & Set Up Vault" workflow for detected USB/external drives, live vault status, write test, and auto-filled volume identity checks (folded away under "Advanced drive identity").
+  - **Evidence:** plain-English event names (`Wrong Password Attempt`, `USB Drive Connected`, `Screen Unlocked`), times in your local time zone, rows tinted by risk, a mark on rows with a saved photo, date/type filtering, "Send Test Alert" verification button, human-readable event summary with optional raw JSON toggle, and double-click photo preview.
   - **Protection:** color-coded status cards (OS & Edition, Disk Encryption, TPM, Secure Boot), plain-English next-step guidance, one-click "Relaunch as Administrator" on Windows, guarded BitLocker setup, and manual BIOS/UEFI checklist.
   - **Updates:** check GitHub Releases directly from inside the app, view release notes and SHA-256 checksums, download and strictly verify assets against `SHA256SUMS.txt`, and install updates automatically.
+
+**Appearance and shortcuts:** the app follows your system's light or dark setting. Click **Theme** at the bottom of the sidebar to switch between System, Light and Dark; the choice is saved in `ui-settings.json` in the state folder. Ctrl+1 to Ctrl+6 (Cmd on macOS) switch pages, F5 or Ctrl+R refreshes the current page, and Ctrl+S saves Rules & Camera. On Windows the app is DPI aware, so it stays sharp on scaled displays.
 
 **Session boundary:** the bundled Windows task runs as the interactive user so session-bound camera permissions can work. It does not run before the first user sign-in, and an OS privacy switch, locked desktop, camera contention, or missing permission may prevent a frame. Windows Security events discovered from before agent startup are logged without misattributing a later camera frame. This suite does not install a privileged pre-logon service.
 
@@ -153,3 +155,7 @@ To scale TripWire OS further, add new `BaseMonitor` implementations (for schedul
 ```bash
 python -m unittest discover -s tests -v
 ```
+
+Window tests in `tests/test_ui_gui.py` need a display and are skipped on headless machines. Some Windows behaviour can only be checked by hand on a real PC; see [`docs/windows-test-checklist.md`](docs/windows-test-checklist.md).
+
+To publish a release with hand-written notes, add `docs/release-notes/<tag>.md` (for example `docs/release-notes/v1.4.0.md`) before pushing the tag. Without that file the release lists the commit subjects since the previous tag.
