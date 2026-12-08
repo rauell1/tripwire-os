@@ -1,0 +1,221 @@
+"""Typed configuration loading and path conventions for TripWire."""
+
+from __future__ import annotations
+
+import json
+import os
+import re
+import tempfile
+from dataclasses import asdict, dataclass, field
+from pathlib import Path
+from typing import Any
+
+
+class ConfigError(ValueError):
+    """Raised when a TripWire configuration is malformed or unsafe."""
+
+
+def default_config_path() -> Path:
+    """Return a per-user configuration path without creating it."""
+    if os.name == "nt":
+        base = Path(os.environ.get("APPDATA", Path.home() / "AppData" / "Roaming"))
+        return base / "TripWire" / "config.json"
+    base = Path(os.environ.get("XDG_CONFIG_HOME", Path.home() / ".config"))
+    return base / "tripwire" / "config.json"
+
+
+def default_state_dir() -> Path:
+    """Return an OS-appropriate per-user runtime/evidence-queue directory."""
+    if os.name == "nt":
+        base = Path(os.environ.get("LOCALAPPDATA", Path.home() / "AppData" / "Local"))
+        return base / "TripWire"
+    base = Path(os.environ.get("XDG_STATE_HOME", Path.home() / ".local" / "state"))
+    return base / "tripwire"
+
+
+@dataclass(slots=True)
+class AgentSettings:
+    poll_interval_seconds: int = 5
+    capture_cooldown_seconds: int = 60
+    event_log_cooldown_seconds: int = 10
+    correlation_window_seconds: int = 600
+    off_hours_start: str = "22:00"
+    off_hours_end: str = "06:00"
+
+
+@dataclass(slots=True)
+class CameraSettings:
+    enabled: bool = False
+    device_index: int = 0
+    capture_on: list[str] = field(default_factory=lambda: ["LOGIN_FAILED"])
+    allow_capture_without_external_storage: bool = False
+
+
+@dataclass(slots=True)
+class StorageSettings:
+    mount_path: str | None = None
+    vault_name: str = "TripWire_Vault"
+    expected_label: str | None = None
+    expected_uuid: str | None = None
+    minimum_free_mb: int = 100
+    allow_unverified_mount: bool = False
+
+
+@dataclass(slots=True)
+class MonitorSettings:
+    windows_security: bool = True
+    windows_usb_storage: bool = True
+    linux_auth_log: bool = True
+    linux_usb_storage: bool = True
+    linux_external_mounts: bool = True
+
+
+@dataclass(slots=True)
+class AppConfig:
+    version: int = 1
+    agent: AgentSettings = field(default_factory=AgentSettings)
+    camera: CameraSettings = field(default_factory=CameraSettings)
+    storage: StorageSettings = field(default_factory=StorageSettings)
+    monitors: MonitorSettings = field(default_factory=MonitorSettings)
+
+    @classmethod
+    def from_dict(cls, data: dict[str, Any]) -> "AppConfig":
+        """Build a config while rejecting unknown top-level and nested keys."""
+        if not isinstance(data, dict):
+            raise ConfigError("Configuration root must be a JSON object.")
+        allowed = {"version", "agent", "camera", "storage", "monitors"}
+        unknown = set(data) - allowed
+        if unknown:
+            raise ConfigError(f"Unknown configuration key(s): {', '.join(sorted(unknown))}")
+
+        def section(name: str, model: type, defaults: Any) -> Any:
+            raw = data.get(name, {})
+            if not isinstance(raw, dict):
+                raise ConfigError(f"'{name}' must be a JSON object.")
+            fields = set(model.__dataclass_fields__)
+            extra = set(raw) - fields
+            if extra:
+                raise ConfigError(f"Unknown '{name}' setting(s): {', '.join(sorted(extra))}")
+            values = {item.name: getattr(defaults, item.name) for item in model.__dataclass_fields__.values()}
+            values.update(raw)
+            try:
+                return model(**values)
+            except (TypeError, ValueError) as exc:
+                raise ConfigError(f"Invalid '{name}' settings: {exc}") from exc
+
+        try:
+            raw_version = data.get("version", 1)
+            if type(raw_version) is not int:
+                raise ConfigError("Config version must be an integer.")
+            version = raw_version
+            if version != 1:
+                raise ConfigError(f"Unsupported config version: {version}")
+            config = cls(
+                version=version,
+                agent=section("agent", AgentSettings, AgentSettings()),
+                camera=section("camera", CameraSettings, CameraSettings()),
+                storage=section("storage", StorageSettings, StorageSettings()),
+                monitors=section("monitors", MonitorSettings, MonitorSettings()),
+            )
+        except (TypeError, ValueError) as exc:
+            if isinstance(exc, ConfigError):
+                raise
+            raise ConfigError(str(exc)) from exc
+        config.validate()
+        return config
+
+    def validate(self) -> None:
+        """Validate ranges and formats that should not reach the agent."""
+        if type(self.version) is not int or self.version != 1:
+            raise ConfigError("version must be the supported integer value 1.")
+        for name, value in (("agent.poll_interval_seconds", self.agent.poll_interval_seconds),
+                            ("agent.capture_cooldown_seconds", self.agent.capture_cooldown_seconds),
+                            ("agent.event_log_cooldown_seconds", self.agent.event_log_cooldown_seconds),
+                            ("agent.correlation_window_seconds", self.agent.correlation_window_seconds),
+                            ("camera.device_index", self.camera.device_index),
+                            ("storage.minimum_free_mb", self.storage.minimum_free_mb)):
+            if type(value) is not int:
+                raise ConfigError(f"{name} must be an integer.")
+        if not 1 <= self.agent.poll_interval_seconds <= 3600:
+            raise ConfigError("agent.poll_interval_seconds must be between 1 and 3600.")
+        if not 0 <= self.agent.capture_cooldown_seconds <= 86400:
+            raise ConfigError("agent.capture_cooldown_seconds must be between 0 and 86400.")
+        if not 0 <= self.agent.event_log_cooldown_seconds <= 86400:
+            raise ConfigError("agent.event_log_cooldown_seconds must be between 0 and 86400 (0 disables event coalescing).")
+        if not 1 <= self.agent.correlation_window_seconds <= 86400:
+            raise ConfigError("agent.correlation_window_seconds must be between 1 and 86400.")
+        for setting_name, value in (("off_hours_start", self.agent.off_hours_start), ("off_hours_end", self.agent.off_hours_end)):
+            try:
+                if not isinstance(value, str) or len(value) != 5:
+                    raise ValueError
+                hour, minute = value.split(":", 1)
+                if not (0 <= int(hour) <= 23 and 0 <= int(minute) <= 59):
+                    raise ValueError
+            except (AttributeError, ValueError):
+                raise ConfigError(f"agent.{setting_name} must use 24-hour HH:MM format.") from None
+        if self.camera.device_index < 0:
+            raise ConfigError("camera.device_index cannot be negative.")
+        if not isinstance(self.camera.capture_on, list) or not all(isinstance(x, str) and x.strip() for x in self.camera.capture_on):
+            raise ConfigError("camera.capture_on must be a list of event-type names.")
+        if self.storage.minimum_free_mb < 0:
+            raise ConfigError("storage.minimum_free_mb cannot be negative.")
+        if not isinstance(self.storage.vault_name, str) or not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._ -]{0,63}", self.storage.vault_name) or self.storage.vault_name in {".", ".."}:
+            raise ConfigError("storage.vault_name must be a simple directory name (letters, digits, spaces, dot, dash or underscore).")
+        for name, value in (("camera.enabled", self.camera.enabled),
+                            ("camera.allow_capture_without_external_storage", self.camera.allow_capture_without_external_storage),
+                            ("storage.allow_unverified_mount", self.storage.allow_unverified_mount),
+                            ("monitors.windows_security", self.monitors.windows_security),
+                            ("monitors.windows_usb_storage", self.monitors.windows_usb_storage),
+                            ("monitors.linux_auth_log", self.monitors.linux_auth_log),
+                            ("monitors.linux_usb_storage", self.monitors.linux_usb_storage),
+                            ("monitors.linux_external_mounts", self.monitors.linux_external_mounts)):
+            if not isinstance(value, bool):
+                raise ConfigError(f"{name} must be true or false.")
+        for name, value in (("storage.mount_path", self.storage.mount_path),
+                            ("storage.expected_label", self.storage.expected_label),
+                            ("storage.expected_uuid", self.storage.expected_uuid)):
+            if value is not None and not isinstance(value, str):
+                raise ConfigError(f"{name} must be a string or null.")
+
+    def to_dict(self) -> dict[str, Any]:
+        """Return JSON-serializable config values."""
+        return asdict(self)
+
+
+def load_config(path: str | Path | None = None) -> AppConfig:
+    """Load a JSON file, using safe defaults if it does not yet exist."""
+    config_path = Path(path).expanduser() if path else default_config_path()
+    if not config_path.exists():
+        return AppConfig()
+    try:
+        with config_path.open("r", encoding="utf-8") as handle:
+            data = json.load(handle)
+    except (OSError, json.JSONDecodeError) as exc:
+        raise ConfigError(f"Could not read configuration at {config_path}: {exc}") from exc
+    if not isinstance(data, dict):
+        raise ConfigError("Configuration root must be a JSON object.")
+    return AppConfig.from_dict(data)
+
+
+def save_config(config: AppConfig, path: str | Path | None = None) -> Path:
+    """Atomically save a config; permissions are private where supported."""
+    config.validate()
+    config_path = Path(path).expanduser() if path else default_config_path()
+    config_path.parent.mkdir(parents=True, exist_ok=True)
+    fd, temp_name = tempfile.mkstemp(prefix=".tripwire-config-", suffix=".tmp", dir=config_path.parent)
+    try:
+        if os.name != "nt":
+            os.chmod(temp_name, 0o600)
+        with os.fdopen(fd, "w", encoding="utf-8") as handle:
+            json.dump(config.to_dict(), handle, indent=2)
+            handle.write("\n")
+            handle.flush()
+            os.fsync(handle.fileno())
+        os.replace(temp_name, config_path)
+    except Exception:
+        try:
+            os.unlink(temp_name)
+        except OSError:
+            pass
+        raise
+    return config_path
