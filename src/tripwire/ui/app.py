@@ -21,6 +21,7 @@ from typing import Any
 from .. import __version__
 from ..config import AppConfig, default_state_dir, load_config, save_config
 from ..core.camera import CameraCapture
+from ..core.process import hidden_subprocess_kwargs
 from ..core.updater import (
     PAGES_URL,
     RELEASES_PAGE_URL,
@@ -1095,7 +1096,11 @@ class TripWireApp:
         if os.name != "nt":
             return
         try:
-            result = subprocess.run(["schtasks.exe", "/Query", "/TN", "TripWireAgent", "/FO", "LIST"], capture_output=True, text=True, timeout=10, check=False)
+            result = subprocess.run(
+                ["schtasks.exe", "/Query", "/TN", "TripWireAgent", "/FO", "LIST"],
+                capture_output=True, text=True, timeout=10, check=False,
+                **hidden_subprocess_kwargs(),
+            )
             text = result.stdout.strip() or result.stderr.strip() or "No TripWireAgent scheduled task found."
             messagebox.showinfo("Auto-start task status", text, parent=self.root)
         except (OSError, subprocess.TimeoutExpired) as exc:

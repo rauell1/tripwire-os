@@ -7,6 +7,7 @@ import shutil
 import subprocess
 from typing import Any
 
+from ..core.process import hidden_subprocess_kwargs
 from ..models import TripWireEvent
 from .base import BaseMonitor
 
@@ -39,8 +40,9 @@ class WindowsUSBStorageMonitor(BaseMonitor):
 
     def poll(self) -> list[TripWireEvent]:
         result = subprocess.run(
-            [self._powershell(), "-NoLogo", "-NoProfile", "-NonInteractive", "-Command", _QUERY],
+            [self._powershell(), "-NoLogo", "-NoProfile", "-NonInteractive", "-WindowStyle", "Hidden", "-Command", _QUERY],
             capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=20, check=False,
+            **hidden_subprocess_kwargs(),
         )
         if result.returncode != 0:
             raise RuntimeError(f"Could not enumerate USB storage: {(result.stderr or result.stdout).strip()}")

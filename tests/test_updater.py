@@ -128,6 +128,18 @@ class UpdaterTests(unittest.TestCase):
                 offenders.append(str(path.relative_to(repo_root)))
         self.assertEqual(offenders, [], f"Found em/en dashes in: {offenders}")
 
+    def test_hidden_subprocess_kwargs_hides_windows_console(self) -> None:
+        import os
+        import subprocess
+        from tripwire.core.process import hidden_subprocess_kwargs
+
+        kwargs = hidden_subprocess_kwargs()
+        if os.name == "nt":
+            self.assertEqual(kwargs.get("creationflags"), subprocess.CREATE_NO_WINDOW)
+            self.assertIn("startupinfo", kwargs)
+        else:
+            self.assertEqual(kwargs, {})
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -20,6 +20,7 @@ from pathlib import Path
 from typing import Any, Callable
 
 from .. import __version__
+from .process import hidden_subprocess_kwargs
 
 GITHUB_OWNER = "rauell1"
 GITHUB_REPO = "tripwire-os"
@@ -387,7 +388,7 @@ def apply_update(
         script_path.write_text(script_content, encoding="utf-8")
         flags = subprocess.CREATE_NEW_PROCESS_GROUP | subprocess.CREATE_NO_WINDOW
         subprocess.Popen(
-            [powershell, "-NoLogo", "-NoProfile", "-ExecutionPolicy", "Bypass", "-File", str(script_path)],
+            [powershell, "-NoLogo", "-NoProfile", "-WindowStyle", "Hidden", "-ExecutionPolicy", "Bypass", "-File", str(script_path)],
             stdin=subprocess.DEVNULL,
             stdout=subprocess.DEVNULL,
             stderr=subprocess.DEVNULL,
@@ -402,6 +403,7 @@ def apply_update(
             text=True,
             timeout=180,
             check=False,
+            **hidden_subprocess_kwargs(),
         )
         if result.returncode != 0:
             detail = (result.stderr or result.stdout or "pip exited with an error").strip()

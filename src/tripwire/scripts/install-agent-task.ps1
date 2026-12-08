@@ -47,7 +47,12 @@ if ($ExecutablePath) {
         Read-Host 'Press Enter to close' | Out-Null
         exit 2
     }
-    $targetExe = $pythonExe
+    $pythonwExe = Join-Path (Split-Path -Parent $pythonExe) 'pythonw.exe'
+    if (Test-Path -LiteralPath $pythonwExe -PathType Leaf) {
+        $targetExe = $pythonwExe
+    } else {
+        $targetExe = $pythonExe
+    }
     $arguments = "-m tripwire agent --config `"$ConfigPath`""
 }
 $answer = Read-Host "Type INSTALL TASK to register '$taskName' for the current interactive user"

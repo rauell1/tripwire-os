@@ -12,6 +12,8 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
+from ..core.process import hidden_subprocess_kwargs
+
 from ..config import StorageSettings
 
 
@@ -34,7 +36,14 @@ class VolumeStatus:
 
 def _run(command: list[str], timeout: float = 4.0) -> subprocess.CompletedProcess[str] | None:
     try:
-        return subprocess.run(command, capture_output=True, text=True, timeout=timeout, check=False)
+        return subprocess.run(
+            command,
+            capture_output=True,
+            text=True,
+            timeout=timeout,
+            check=False,
+            **hidden_subprocess_kwargs(),
+        )
     except (OSError, subprocess.TimeoutExpired):
         return None
 

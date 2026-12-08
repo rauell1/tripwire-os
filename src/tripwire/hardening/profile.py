@@ -12,6 +12,8 @@ from dataclasses import asdict, dataclass, field
 from pathlib import Path
 from typing import Any
 
+from ..core.process import hidden_subprocess_kwargs
+
 
 @dataclass(slots=True)
 class HostProtectionProfile:
@@ -105,7 +107,16 @@ try {
 
 def _run(command: list[str], timeout: float = 15) -> subprocess.CompletedProcess[str] | None:
     try:
-        return subprocess.run(command, capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=timeout, check=False)
+        return subprocess.run(
+            command,
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            timeout=timeout,
+            check=False,
+            **hidden_subprocess_kwargs(),
+        )
     except (OSError, subprocess.TimeoutExpired):
         return None
 
@@ -124,7 +135,7 @@ def _windows_profile() -> HostProtectionProfile:
     if not executable:
         profile.notes.append("PowerShell is unavailable; edition, TPM, BitLocker and Secure Boot checks could not run.")
         return profile
-    result = _run([executable, "-NoLogo", "-NoProfile", "-NonInteractive", "-Command", _WINDOWS_QUERY])
+    result = _run([executable, "-NoLogo", "-NoProfile", "-NonInteractive", "-WindowStyle", "Hidden", "-Command", _WINDOWS_QUERY])
     if not result or result.returncode != 0:
         profile.notes.append("Read-only PowerShell checks failed; try an elevated PowerShell window and inspect manually.")
         return profile

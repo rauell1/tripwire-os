@@ -11,6 +11,7 @@ from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any
 
+from ..core.process import hidden_subprocess_kwargs
 from ..models import TripWireEvent
 from .base import BaseMonitor, utc_now
 
@@ -95,8 +96,9 @@ class WindowsSecurityMonitor(BaseMonitor):
         env["TW_START_TIME"] = start.isoformat()
         executable = self._powershell_executable()
         result = subprocess.run(
-            [executable, "-NoLogo", "-NoProfile", "-NonInteractive", "-Command", _QUERY],
+            [executable, "-NoLogo", "-NoProfile", "-NonInteractive", "-WindowStyle", "Hidden", "-Command", _QUERY],
             capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=20, env=env, check=False,
+            **hidden_subprocess_kwargs(),
         )
         if result.returncode != 0:
             message = (result.stderr or result.stdout or "PowerShell query failed").strip()
