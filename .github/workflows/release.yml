@@ -1,0 +1,174 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Release tag to build and publish (for example v1.0.0)"
+        required: true
+        type: string
+
+permissions:
+  contents: write
+  id-token: write
+  attestations: write
+
+jobs:
+  build-python:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install build tools
+        run: python -m pip install --upgrade pip build
+
+      - name: Run tests
+        env:
+          PYTHONPATH: src
+        run: python -m unittest discover -s tests -v
+
+      - name: Build wheel and source distribution
+        run: python -m build --outdir dist-python
+
+      - name: Upload Python artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: python-dist
+          path: dist-python/*
+
+  build-windows:
+    runs-on: windows-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install dependencies and PyInstaller
+        run: |
+          python -m pip install --upgrade pip
+          python -m pip install -e ".[camera,preview]" pyinstaller
+
+      - name: Run tests
+        run: python -m unittest discover -s tests -v
+
+      - name: Resolve release tag
+        id: tag
+        shell: pwsh
+        run: |
+          $tag = "${{ github.event.inputs.tag }}"
+          if (-not $tag) { $tag = "${{ github.ref_name }}" }
+          "value=$tag" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
+
+      - name: Build standalone Windows executable
+        shell: pwsh
+        run: |
+          $exeName = "TripWireOS-$($env:RELEASE_TAG)-windows-x64"
+          pyinstaller `
+            --noconfirm `
+            --clean `
+            --onefile `
+            --noconsole `
+            --name $exeName `
+            --paths src `
+            --add-data "src\tripwire\scripts;tripwire\scripts" `
+            --hidden-import tripwire.ui.app `
+            scripts\pyinstaller_entry.py
+        env:
+          RELEASE_TAG: ${{ steps.tag.outputs.value }}
+
+      - name: Smoke test Windows executable
+        shell: pwsh
+        run: |
+          $exe = "dist\TripWireOS-$($env:RELEASE_TAG)-windows-x64.exe"
+          if (-not (Test-Path $exe)) { throw "Missing executable: $exe" }
+          (Get-Item $exe).Length
+        env:
+          RELEASE_TAG: ${{ steps.tag.outputs.value }}
+
+      - name: Upload Windows executable
+        uses: actions/upload-artifact@v4
+        with:
+          name: windows-exe
+          path: dist/*.exe
+
+  publish-release:
+    needs: [build-python, build-windows]
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Download build artifacts
+        uses: actions/download-artifact@v4
+        with:
+          path: release-artifacts
+          merge-multiple: true
+
+      - name: Resolve release tag
+        id: tag
+        run: |
+          TAG="${{ github.event.inputs.tag }}"
+          if [ -z "$TAG" ]; then
+            TAG="${GITHUB_REF_NAME}"
+          fi
+          echo "value=${TAG}" >> "$GITHUB_OUTPUT"
+
+      - name: Generate SHA256SUMS.txt
+        working-directory: release-artifacts
+        run: |
+          sha256sum * > SHA256SUMS.txt
+          cat SHA256SUMS.txt
+
+      - name: Attest build provenance
+        uses: actions/attest-build-provenance@v2
+        with:
+          subject-path: release-artifacts/*
+
+      - name: Publish GitHub Release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAG: ${{ steps.tag.outputs.value }}
+        run: |
+          cat > release-notes.md <<EOF
+          ## TripWire OS ${TAG}
+
+          Modular laptop intrusion detection and physical boot hardening suite.
+
+          ### Downloads & Web Hub
+          - Beginner-friendly downloads page: https://rauell1.github.io/tripwire-os/
+          - In-app updates: open the **Updates** tab in TripWire OS or run \`tripwire update --apply\`.
+
+          ### SHA-256 Checksums
+          All release assets are signed with GitHub build provenance attestations and listed in \`SHA256SUMS.txt\`:
+
+          \`\`\`text
+          $(cat release-artifacts/SHA256SUMS.txt)
+          \`\`\`
+
+          Verify on Windows PowerShell:
+          \`\`\`powershell
+          Get-FileHash .\TripWireOS-${TAG}-windows-x64.exe -Algorithm SHA256
+          \`\`\`
+          EOF
+
+          if gh release view "${TAG}" >/dev/null 2>&1; then
+            gh release upload "${TAG}" release-artifacts/* --clobber
+            gh release edit "${TAG}" --title "TripWire OS ${TAG}" --notes-file release-notes.md
+          else
+            gh release create "${TAG}" release-artifacts/* \
+              --title "TripWire OS ${TAG}" \
+              --notes-file release-notes.md
+          fi

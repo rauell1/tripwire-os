@@ -1,0 +1,134 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>TripWire OS - Laptop Intrusion Detection & Physical Hardening</title>
+  <meta name="description" content="Download TripWire OS, a modular laptop intrusion detection and physical boot hardening suite with external vault storage, SHA-256 signed releases, and in-app GitHub updates.">
+  <link rel="stylesheet" href="styles.css">
+</head>
+<body>
+  <header>
+    <div class="container nav">
+      <div class="brand">
+        <span class="brand-badge">TW</span>
+        <span>TripWire OS</span>
+      </div>
+      <nav class="nav-links">
+        <a href="#download">Latest Download</a>
+        <a href="#releases">All Releases</a>
+        <a href="#verify">Verify SHA-256</a>
+        <a href="https://github.com/rauell1/tripwire-os" target="_blank" rel="noopener">GitHub Repo</a>
+      </nav>
+    </div>
+  </header>
+
+  <main class="container">
+    <section class="hero">
+      <span class="eyebrow">Local-First Security Suite</span>
+      <h1>Know when someone tries to access your laptop.</h1>
+      <p class="subtitle">
+        TripWire OS combines a lightweight background monitoring agent (<code>tripwire</code> / <code>tripwire-agent</code>)
+        and a desktop companion app written in Python and PowerShell. Save structured audit logs and opt-in webcam
+        evidence to a verified external drive (<code>TripWire_Vault/</code>), and run OS-aware BitLocker and boot-protection checks.
+      </p>
+      <div class="cta-row">
+        <a id="hero-download-btn" class="btn btn-primary" href="https://github.com/rauell1/tripwire-os/releases/latest">
+          Download Latest Release
+        </a>
+        <a class="btn" href="#releases">Browse All Releases</a>
+        <a class="btn" href="https://github.com/rauell1/tripwire-os" target="_blank" rel="noopener">Source Code</a>
+      </div>
+      <p id="hero-version-meta" class="meta" style="margin-top: 12px;">
+        Synced automatically with GitHub Releases and SHA256SUMS.txt.
+      </p>
+    </section>
+
+    <section>
+      <div class="grid-3">
+        <div class="card feature-card">
+          <h3>Background Agent + Desktop App</h3>
+          <p>
+            Monitors Windows Security logon/unlock events (4625, 4624, 4800, 4801), Linux auth logs, and USB storage changes,
+            paired with a clean Tkinter control center.
+          </p>
+        </div>
+        <div class="card feature-card">
+          <h3>Verified External Vault</h3>
+          <p>
+            Writes JSONL/CSV logs and opt-in timestamped webcam captures to <code>TripWire_Vault/</code> on a verified USB/SSD,
+            with a safe local queue when unplugged.
+          </p>
+        </div>
+        <div class="card feature-card">
+          <h3>OS-Aware Boot Hardening</h3>
+          <p>
+            Checks Windows edition, TPM, Secure Boot, and BitLocker readiness before launching a guarded recovery-key workflow,
+            or gives LUKS/FileVault guidance on Linux and macOS.
+          </p>
+        </div>
+      </div>
+    </section>
+
+    <section id="download">
+      <h2>Latest Release</h2>
+      <div id="latest-release">
+        <div class="card"><p class="status-text">Loading latest release from GitHub...</p></div>
+      </div>
+    </section>
+
+    <section id="verify">
+      <h2>How to Install, Verify SHA-256, and Auto-Update</h2>
+      <div class="card">
+        <p>
+          Every TripWire OS release is built automatically by GitHub Actions and published with a
+          <code>SHA256SUMS.txt</code> manifest and build provenance attestation.
+        </p>
+        <h3>1. Verify your download (Windows PowerShell)</h3>
+        <pre class="code-block">Get-FileHash .\TripWireOS-v1.0.0-windows-x64.exe -Algorithm SHA256</pre>
+        <p class="meta">Compare the output hash against the SHA-256 listed above or inside <code>SHA256SUMS.txt</code>.</p>
+
+        <h3>2. Or install via Python</h3>
+        <pre class="code-block">python -m pip install tripwire_os-1.0.0-py3-none-any.whl
+tripwire init
+tripwire gui</pre>
+
+        <h3>3. Direct GitHub updates from inside the app</h3>
+        <p>
+          Starting from <code>v1.0.0</code>, open the <strong>Updates</strong> tab in TripWire OS (or run
+          <code>tripwire update --apply</code>). TripWire checks GitHub Releases, verifies the downloaded file against
+          <code>SHA256SUMS.txt</code>, and updates automatically.
+        </p>
+
+        <div class="notice">
+          <strong>Privacy default:</strong> Webcam capture is disabled by default. Enable it explicitly only on devices
+          you own or administer, keep the OS camera indicator visible, and store your BitLocker recovery key off-device.
+        </div>
+      </div>
+    </section>
+
+    <section id="releases">
+      <h2>All Releases</h2>
+      <p class="meta" style="margin-top: -6px; margin-bottom: 14px;">
+        Every published version appears here automatically as soon as it is released on GitHub.
+      </p>
+      <div id="all-releases" class="release-stack">
+        <div class="card"><p class="status-text">Loading release history...</p></div>
+      </div>
+    </section>
+  </main>
+
+  <footer class="container">
+    <span>TripWire OS | Open-source MIT License</span>
+    <span>
+      <a href="https://github.com/rauell1/tripwire-os" target="_blank" rel="noopener">GitHub</a>
+      |
+      <a href="https://github.com/rauell1/tripwire-os/releases" target="_blank" rel="noopener">Releases</a>
+      |
+      <a href="https://github.com/rauell1/tripwire-os/issues" target="_blank" rel="noopener">Report an Issue</a>
+    </span>
+  </footer>
+
+  <script src="app.js"></script>
+</body>
+</html>

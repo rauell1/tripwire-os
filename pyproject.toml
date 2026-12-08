@@ -4,13 +4,19 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "tripwire-os"
-version = "0.1.0"
-description = "A modular laptop intrusion detection and physical hardening suite."
+version = "1.0.0"
+description = "Modular laptop intrusion detection and physical boot hardening suite with external vault support."
 readme = "README.md"
 requires-python = ">=3.10"
 license = { text = "MIT" }
 authors = [{ name = "TripWire OS contributors" }]
 dependencies = []
+
+[project.urls]
+Homepage = "https://rauell1.github.io/tripwire-os/"
+Repository = "https://github.com/rauell1/tripwire-os"
+Releases = "https://github.com/rauell1/tripwire-os/releases"
+Issues = "https://github.com/rauell1/tripwire-os/issues"
 
 [project.optional-dependencies]
 camera = ["opencv-python>=4.8"]
@@ -19,6 +25,7 @@ dev = ["pytest>=7"]
 
 [project.scripts]
 tripwire = "tripwire.cli:main"
+tripwire-agent = "tripwire.cli:agent_main"
 
 [tool.setuptools]
 package-dir = {"" = "src"}

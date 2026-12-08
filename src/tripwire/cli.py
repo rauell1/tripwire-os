@@ -18,6 +18,14 @@ from .hardening.profile import inspect_host
 from .models import TripWireEvent
 from .monitors.factory import create_monitors
 from .core.engine import TripWireEngine
+from .core.updater import (
+    PAGES_URL,
+    UpdateError,
+    apply_update,
+    check_for_updates,
+    download_and_verify_asset,
+    select_asset_for_platform,
+)
 from .storage.vault import VaultStorage
 
 
@@ -65,6 +73,11 @@ def build_parser() -> argparse.ArgumentParser:
 
     gui = subparsers.add_parser("gui", help="Open the TripWire OS desktop companion.")
     _add_config_argument(gui)
+
+    update = subparsers.add_parser("update", help="Check for or install SHA-256 verified updates from GitHub Releases.")
+    _add_config_argument(update)
+    update.add_argument("--apply", action="store_true", help="Download, verify SHA-256, and install the latest release if newer.")
+    update.add_argument("--json", action="store_true", help="Print machine-readable JSON.")
     return parser
 
 
@@ -179,7 +192,7 @@ def _status(config: AppConfig, config_path: Path, as_json: bool) -> int:
         print(f"TripWire OS {__version__}")
         print(f"Config: {config_path}")
         print(f"Camera capture: {'enabled' if config.camera.enabled else 'disabled (safe default)'}")
-        print(f"Vault: {'READY' if vault_status.available else 'NOT READY'} — {vault_status.reason}")
+        print(f"Vault: {'READY' if vault_status.available else 'NOT READY'} - {vault_status.reason}")
         if vault_status.vault_path:
             print(f"Vault path: {vault_status.vault_path}")
         print("\n" + host.summary())
@@ -212,7 +225,7 @@ def _run_vault(args: argparse.Namespace, config: AppConfig) -> int:
         return 2
     if args.write_test:
         ok, message = storage.test_write()
-        print(f"Write test: {'PASS' if ok else 'FAIL'} — {message}")
+        print(f"Write test: {'PASS' if ok else 'FAIL'} - {message}")
         return 0 if ok else 2
     return 0
 
@@ -245,9 +258,49 @@ def _run_test_event(args: argparse.Namespace, config: AppConfig) -> int:
     return 0
 
 
+def _run_update(args: argparse.Namespace) -> int:
+    try:
+        result = check_for_updates()
+    except UpdateError as exc:
+        print(f"Update check failed: {exc}", file=sys.stderr)
+        return 2
+    if args.json and not args.apply:
+        print(json.dumps(result.to_dict(), indent=2, ensure_ascii=False))
+        return 0
+    print(f"Current version: {result.current_version}")
+    print(f"Latest release:  {result.latest_version} ({result.tag_name})")
+    print(f"Release page:    {result.html_url}")
+    print(f"Downloads hub:   {PAGES_URL}")
+    if not result.update_available:
+        print("You are already running the latest version.")
+        return 0
+    asset = select_asset_for_platform(result)
+    if not args.apply:
+        if asset:
+            print(f"Recommended asset: {asset.name} (SHA-256: {asset.sha256 or 'not listed'})")
+        print("Run 'tripwire update --apply' or use the desktop app's Updates dialog to install.")
+        return 0
+    if asset is None:
+        print("No matching release asset was found for this platform. Download manually from the release page.", file=sys.stderr)
+        return 2
+    try:
+        download_dir = default_state_dir() / "updates" / result.tag_name
+        verified_file = download_and_verify_asset(asset, download_dir)
+        print(f"Verified SHA-256 for {verified_file.name}: {asset.sha256}")
+        _should_exit, message = apply_update(verified_file)
+        print(message)
+        return 0
+    except UpdateError as exc:
+        print(f"Update failed: {exc}", file=sys.stderr)
+        return 2
+
+
 def main(argv: list[str] | None = None) -> int:
+    effective_argv = list(sys.argv[1:] if argv is None else argv)
+    if not effective_argv and getattr(sys, "frozen", False):
+        effective_argv = ["gui"]
     parser = build_parser()
-    args = parser.parse_args(argv)
+    args = parser.parse_args(effective_argv)
     try:
         if args.command == "init":
             path = Path(args.config).expanduser() if args.config else default_config_path()
@@ -263,6 +316,8 @@ def main(argv: list[str] | None = None) -> int:
             print("Camera capture is disabled by default. Configure a verified external vault before enabling it.")
             return 0
 
+        if args.command == "update":
+            return _run_update(args)
         config, config_path = _load_for_args(args)
         if args.command == "agent":
             return _run_agent(args, config)
@@ -291,3 +346,9 @@ def main(argv: list[str] | None = None) -> int:
         print(f"TripWire error: {exc}", file=sys.stderr)
         return 2
     return 0
+
+
+def agent_main(argv: list[str] | None = None) -> int:
+    """Entry point for the ``tripwire-agent`` command."""
+    args = list(sys.argv[1:] if argv is None else argv)
+    return main(["agent", *args])

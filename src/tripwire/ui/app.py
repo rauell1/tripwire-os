@@ -9,7 +9,9 @@ import shutil
 import signal
 import subprocess
 import sys
+import threading
 import tkinter as tk
+import webbrowser
 from datetime import datetime
 from importlib import resources
 from pathlib import Path
@@ -19,6 +21,17 @@ from typing import Any
 from .. import __version__
 from ..config import AppConfig, default_state_dir, load_config, save_config
 from ..core.camera import CameraCapture
+from ..core.updater import (
+    PAGES_URL,
+    RELEASES_PAGE_URL,
+    UpdateCheckResult,
+    UpdateError,
+    apply_update,
+    check_for_updates,
+    download_and_verify_asset,
+    is_frozen_executable,
+    select_asset_for_platform,
+)
 from ..hardening.bitlocker import HardeningError, launch_bitlocker_setup
 from ..hardening.profile import HostProtectionProfile, inspect_host
 from ..models import TripWireEvent
@@ -41,6 +54,8 @@ class TripWireApp:
         self.profile: HostProtectionProfile | None = None
         self._events_by_id: dict[str, dict[str, Any]] = {}
         self._preview_image = None
+        self._latest_update: UpdateCheckResult | None = None
+        self._update_busy = False
 
         self.root.title(f"TripWire OS · {__version__}")
         self.root.geometry("1080x760")
@@ -91,14 +106,17 @@ class TripWireApp:
         self.evidence_tab = ttk.Frame(self.notebook, padding=14)
         self.storage_tab = ttk.Frame(self.notebook, padding=18)
         self.protection_tab = ttk.Frame(self.notebook, padding=18)
+        self.updates_tab = ttk.Frame(self.notebook, padding=18)
         self.notebook.add(self.overview_tab, text="Overview")
         self.notebook.add(self.evidence_tab, text="Evidence")
         self.notebook.add(self.storage_tab, text="Storage")
         self.notebook.add(self.protection_tab, text="Protection")
+        self.notebook.add(self.updates_tab, text="Updates")
         self._build_overview()
         self._build_evidence()
         self._build_storage()
         self._build_protection()
+        self._build_updates()
 
     @staticmethod
     def _card(parent: ttk.Frame, title: str, value_var: tk.StringVar) -> ttk.Frame:
@@ -263,6 +281,148 @@ class TripWireApp:
         self.protection_status_var = tk.StringVar(value="")
         ttk.Label(self.protection_tab, textvariable=self.protection_status_var, style="Sub.TLabel", wraplength=900).pack(anchor="w", pady=(9, 0))
 
+    def _build_updates(self) -> None:
+        intro = ttk.Label(
+            self.updates_tab,
+            text="Check GitHub Releases directly from TripWire OS. Every downloaded release asset is verified against its published SHA256SUMS.txt checksum before installation.",
+            style="Sub.TLabel",
+            wraplength=940,
+        )
+        intro.pack(anchor="w", pady=(0, 14))
+
+        cards = ttk.Frame(self.updates_tab)
+        cards.pack(fill="x", pady=(0, 12))
+        self.current_version_var = tk.StringVar(value=f"v{__version__}")
+        self.latest_version_var = tk.StringVar(value="Not checked yet")
+        self.install_mode_var = tk.StringVar(value="Standalone app (.exe)" if is_frozen_executable() else "Python package")
+        self._card(cards, "Installed version", self.current_version_var).pack(side="left", fill="both", expand=True, padx=(0, 10))
+        self._card(cards, "Latest GitHub release", self.latest_version_var).pack(side="left", fill="both", expand=True, padx=5)
+        self._card(cards, "Install type", self.install_mode_var).pack(side="left", fill="both", expand=True, padx=(10, 0))
+
+        action_row = ttk.Frame(self.updates_tab)
+        action_row.pack(fill="x", pady=(0, 10))
+        self.check_update_button = ttk.Button(action_row, text="Check for updates", style="Accent.TButton", command=self._check_updates)
+        self.check_update_button.pack(side="left")
+        self.install_update_button = ttk.Button(action_row, text="Download & install verified update", command=self._install_update, state="disabled")
+        self.install_update_button.pack(side="left", padx=8)
+        ttk.Button(action_row, text="Open Releases Hub", command=lambda: webbrowser.open(PAGES_URL)).pack(side="right")
+        ttk.Button(action_row, text="Open GitHub Releases", command=lambda: webbrowser.open(RELEASES_PAGE_URL)).pack(side="right", padx=(0, 8))
+
+        self.update_status_var = tk.StringVar(value="Click 'Check for updates' to query GitHub Releases and SHA-256 checksums.")
+        ttk.Label(self.updates_tab, textvariable=self.update_status_var, wraplength=940).pack(anchor="w", pady=(0, 10))
+
+        notes_box = ttk.LabelFrame(self.updates_tab, text="Release details & SHA-256 verification", padding=12)
+        notes_box.pack(fill="both", expand=True)
+        self.update_details = tk.Text(notes_box, wrap="word", height=14, state="disabled", font=("Consolas", 9), relief="flat", bg="#ffffff")
+        self.update_details.pack(fill="both", expand=True)
+
+    def _set_update_details(self, text: str) -> None:
+        self.update_details.configure(state="normal")
+        self.update_details.delete("1.0", "end")
+        self.update_details.insert("1.0", text)
+        self.update_details.configure(state="disabled")
+
+    def _check_updates(self) -> None:
+        if self._update_busy:
+            return
+        self._update_busy = True
+        self.check_update_button.configure(state="disabled")
+        self.install_update_button.configure(state="disabled")
+        self.update_status_var.set("Checking GitHub Releases...")
+
+        def worker() -> None:
+            try:
+                result = check_for_updates(__version__)
+                self.root.after(0, lambda: self._on_update_check_done(result, None))
+            except UpdateError as exc:
+                self.root.after(0, lambda err=exc: self._on_update_check_done(None, str(err)))
+
+        threading.Thread(target=worker, daemon=True).start()
+
+    def _on_update_check_done(self, result: UpdateCheckResult | None, error: str | None) -> None:
+        self._update_busy = False
+        self.check_update_button.configure(state="normal")
+        if error or result is None:
+            self._latest_update = None
+            self.latest_version_var.set("Check failed")
+            self.update_status_var.set(error or "Could not check for updates.")
+            self._set_update_details(f"Error: {error}\n\nReleases Hub: {PAGES_URL}\nGitHub Releases: {RELEASES_PAGE_URL}")
+            return
+
+        self._latest_update = result
+        self.latest_version_var.set(result.tag_name)
+        asset = select_asset_for_platform(result)
+        lines = [
+            f"Release:    {result.release_name} ({result.tag_name})",
+            f"Published:  {result.published_at or 'unknown'}",
+            f"GitHub URL: {result.html_url}",
+            f"Web Hub:    {PAGES_URL}",
+            f"Checksums:  {result.checksums_url or 'SHA256SUMS.txt not attached'}",
+            "",
+        ]
+        if asset:
+            lines.append(f"Matched asset: {asset.name}")
+            lines.append(f"Asset SHA-256: {asset.sha256 or 'not listed in SHA256SUMS.txt'}")
+            lines.append("")
+        if result.body.strip():
+            lines.append("Release notes:")
+            lines.append(result.body.strip())
+        self._set_update_details("\n".join(lines))
+
+        if result.update_available:
+            if asset and asset.sha256:
+                self.update_status_var.set(f"Update available: {result.tag_name}. SHA-256 checksum found; ready to download and install.")
+                self.install_update_button.configure(state="normal")
+            else:
+                self.update_status_var.set(f"Update available: {result.tag_name}. Download manually from the Releases Hub (no verified platform asset matched).")
+        else:
+            self.update_status_var.set(f"Up to date. You are running v{__version__} (latest release is {result.tag_name}).")
+
+    def _install_update(self) -> None:
+        if self._update_busy or self._latest_update is None:
+            return
+        result = self._latest_update
+        asset = select_asset_for_platform(result)
+        if asset is None or not asset.sha256:
+            messagebox.showwarning("Cannot install automatically", "No SHA-256 verified release asset matched this platform. Open the Releases Hub to download manually.", parent=self.root)
+            return
+        if not messagebox.askyesno(
+            "Install verified update",
+            f"Download {asset.name} ({result.tag_name}), verify its SHA-256 checksum, and install it now?\n\nExpected SHA-256:\n{asset.sha256}",
+            parent=self.root,
+        ):
+            return
+        self._update_busy = True
+        self.check_update_button.configure(state="disabled")
+        self.install_update_button.configure(state="disabled")
+        self.update_status_var.set(f"Downloading and verifying {asset.name}...")
+
+        def worker() -> None:
+            try:
+                download_dir = self.state_dir / "updates" / result.tag_name
+                verified_file = download_and_verify_asset(asset, download_dir)
+                relaunch = ["--config", str(self.config_path)] if self.config_path else []
+                should_exit, message = apply_update(verified_file, relaunch_args=relaunch)
+                self.root.after(0, lambda: self._on_update_install_done(should_exit, message, None))
+            except UpdateError as exc:
+                self.root.after(0, lambda err=exc: self._on_update_install_done(False, "", str(err)))
+
+        threading.Thread(target=worker, daemon=True).start()
+
+    def _on_update_install_done(self, should_exit: bool, message: str, error: str | None) -> None:
+        self._update_busy = False
+        self.check_update_button.configure(state="normal")
+        if error:
+            self.update_status_var.set(f"Update failed: {error}")
+            messagebox.showerror("Update failed", error, parent=self.root)
+            return
+        self.update_status_var.set(message)
+        messagebox.showinfo("Update ready", message, parent=self.root)
+        if should_exit:
+            if self.agent_process is not None and self.agent_process.poll() is None:
+                self._stop_agent()
+            self.root.destroy()
+
     def _refresh_all(self) -> None:
         self._refresh_storage()
         self._refresh_agent_status()
@@ -364,12 +524,13 @@ class TripWireApp:
             log_path = self.state_dir / "agent-console.log"
             self.agent_log_handle = log_path.open("a", encoding="utf-8")
             env = os.environ.copy()
-            source_root = Path(__file__).resolve().parents[2]
-            previous = env.get("PYTHONPATH", "")
-            env["PYTHONPATH"] = str(source_root) + (os.pathsep + previous if previous else "")
-            command = [sys.executable, "-m", "tripwire", "agent", "--config", str(self.config_path or "")]
-            if not self.config_path:
-                command = [sys.executable, "-m", "tripwire", "agent"]
+            if is_frozen_executable():
+                command = [sys.executable, "agent", "--config", str(self.config_path)] if self.config_path else [sys.executable, "agent"]
+            else:
+                source_root = Path(__file__).resolve().parents[2]
+                previous = env.get("PYTHONPATH", "")
+                env["PYTHONPATH"] = str(source_root) + (os.pathsep + previous if previous else "")
+                command = [sys.executable, "-m", "tripwire", "agent", "--config", str(self.config_path)] if self.config_path else [sys.executable, "-m", "tripwire", "agent"]
             flags = subprocess.CREATE_NEW_PROCESS_GROUP | subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0
             # Keep output local to the current user's state directory, not the evidence vault.
             self.agent_process = subprocess.Popen(command, stdout=self.agent_log_handle, stderr=subprocess.STDOUT,
@@ -396,6 +557,10 @@ class TripWireApp:
         self.root.after(700, self._refresh_agent_status)
 
     def _resource_script(self, name: str) -> Path:
+        if getattr(sys, "frozen", False) and hasattr(sys, "_MEIPASS"):
+            bundled = Path(getattr(sys, "_MEIPASS")) / "tripwire" / "scripts" / name
+            if bundled.is_file():
+                return bundled
         try:
             return Path(str(resources.files("tripwire").joinpath("scripts", name)))
         except Exception as exc:
@@ -419,10 +584,11 @@ class TripWireApp:
 
     def _install_task(self) -> None:
         self._save_config()
+        target_flag = "-ExecutablePath" if is_frozen_executable() else "-PythonPath"
         if self.config_path:
-            self._launch_task_script("install-agent-task.ps1", ["-PythonPath", sys.executable, "-ConfigPath", str(self.config_path)])
+            self._launch_task_script("install-agent-task.ps1", [target_flag, sys.executable, "-ConfigPath", str(self.config_path)])
         else:
-            self._launch_task_script("install-agent-task.ps1", ["-PythonPath", sys.executable])
+            self._launch_task_script("install-agent-task.ps1", [target_flag, sys.executable])
 
     def _remove_task(self) -> None:
         self._launch_task_script("uninstall-agent-task.ps1")
@@ -469,8 +635,8 @@ class TripWireApp:
             self._events_by_id[event_id] = record
             self.events_tree.insert("", "end", iid=event_id, values=(
                 timestamp.replace("T", " ").replace("Z", " UTC"), event_type,
-                record.get("username") or "—", record.get("camera_status") or "—",
-                ", ".join(record.get("risk_flags") or []) or "—",
+                record.get("username") or "-", record.get("camera_status") or "-",
+                ", ".join(record.get("risk_flags") or []) or "-",
             ))
             shown += 1
         self.event_count_var.set(f"Showing {shown} event(s); evidence on external storage when available, otherwise queued locally.")
@@ -591,9 +757,9 @@ class TripWireApp:
         status = self.storage.status()
         if status.available:
             free = f" · {status.free_mb:.1f} MB free" if status.free_mb is not None else ""
-            self.storage_status_var.set(f"READY — {status.reason}\nMount: {status.mount_path}\nVault: {status.vault_path}{free}\nLabel: {status.label or 'not reported'} · ID: {status.uuid or 'not reported'}")
+            self.storage_status_var.set(f"READY - {status.reason}\nMount: {status.mount_path}\nVault: {status.vault_path}{free}\nLabel: {status.label or 'not reported'} · ID: {status.uuid or 'not reported'}")
         else:
-            self.storage_status_var.set(f"NOT READY — {status.reason}\nQueued event metadata: {self.storage.pending_path}\nNo image is captured locally unless that option is explicitly enabled.")
+            self.storage_status_var.set(f"NOT READY - {status.reason}\nQueued event metadata: {self.storage.pending_path}\nNo image is captured locally unless that option is explicitly enabled.")
 
     def _test_storage(self) -> None:
         status = self.storage.status()

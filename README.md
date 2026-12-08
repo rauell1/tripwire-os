@@ -1,46 +1,75 @@
 # TripWire OS
 
-TripWire OS is a modular, local-first laptop intrusion-detection and physical-hardening foundation. It pairs a lightweight `tripwire` Python agent/CLI with a Tkinter desktop companion, plus small PowerShell helpers for Windows logon-at-sign-in and a guarded BitLocker workflow.
+TripWire OS is a modular, local-first laptop intrusion detection and physical boot hardening suite. It combines a lightweight headless Python agent (`tripwire` / `tripwire-agent` CLI), a Tkinter desktop companion app (`TripWire OS`), and guarded PowerShell helpers for Windows logon scheduling and OS-aware BitLocker setup.
 
-> **Privacy and safety defaults:** the webcam is disabled by default. Enable it explicitly in the app/config, keep the operating-system camera indicator visible, and follow local law and workplace/household consent requirements. TripWire is designed for a device you own or administer; it does not bypass logins, hide itself, or disable camera/privacy controls. Vault images/logs are ordinary files and are **not encrypted by TripWire**; use an encrypted external volume and protect its physical access. Without a verified external vault, events are queued locally and image capture is skipped by default.
+**Downloads & Releases Hub (GitHub Pages):** https://rauell1.github.io/tripwire-os/  
+**GitHub Releases (SHA-256 signed):** https://github.com/rauell1/tripwire-os/releases
+
+> **Privacy and safety defaults:** the webcam is disabled by default. Enable it explicitly in the app or config, keep the operating-system camera indicator visible, and follow local law and workplace/household consent requirements. TripWire OS is designed for a device you own or administer; it does not bypass logins, hide itself, or disable camera/privacy controls. Vault images and logs are ordinary files and are **not encrypted by TripWire**; use an encrypted external volume and protect its physical access. Without a verified external vault, events are queued locally and image capture is skipped by default.
 
 ## Motivation and threat model
 
-TripWire addresses a defensive, owner-administered-device use case: detect signs of unauthorized access and improve resistance to offline or physical boot bypass. Relevant paths include unencrypted storage or external boot that bypasses OS login; missing firmware passwords or boot-order restrictions; an unlocked/walk-away session; exposed remote sessions; and account, service, or local-privilege abuse. Useful clues include failed logons (Windows 4625), interactive successes (4624), workstation lock/unlock (4800/4801), removable-storage changes, and additional process/task/file detectors added through the monitor interface. No single event proves intrusion or proves a device is clean.
+TripWire OS addresses a defensive, owner-administered-device use case: detect signs of unauthorized access and improve resistance to offline or physical boot bypass.
 
-The agent is for low-overhead monitoring and structured evidence; the desktop app is for visible controls, evidence review, camera/storage tests, and guided hardening. OS logs require the relevant audit policy and permissions. A camera frame is not available in every login/session boundary and is never substituted for an audit record.
+1. **Physical / boot bypasses:** unencrypted storage, missing BIOS/UEFI passwords, or unrestricted external USB boot can let an attacker read files or tamper with binaries without passing OS login.
+2. **Unlocked sessions and account abuse:** walk-away unlocked screens, exposed remote sessions, or local privilege issues can permit actions under an active session.
+3. **Forensic audit trails:** failed logons (Windows Security Event ID `4625`), interactive successes (`4624`), workstation lock/unlock (`4800`/`4801`), off-hours activity, post-failure unlocks, and removable-storage connections provide structured clues. No single event proves intrusion or proves a device is clean.
+
+The background agent handles low-overhead event polling and structured evidence logging. The desktop companion app provides visible controls, evidence browsing, camera and external-drive tests, OS-aware physical hardening checks, and direct SHA-256 verified GitHub updates.
 
 ## What is included
 
-- Windows Security log polling for failed/successful interactive logons and workstation lock/unlock events (4625, 4624, 4800, 4801), with off-hours and recent-failure correlation flags.
-- Linux auth-log monitoring for common SSH/PAM failures and successes, sysfs detection of USB/removable block-device arrival/removal (even before mounting), and external-mount detection. Coverage depends on distro logging and permissions; it does not claim to observe every local desktop unlock.
-- USB storage arrival/removal monitoring on Windows and Linux, plus external-mount detection on Linux/macOS. Devices already attached when an agent starts are treated as baseline inventory; only subsequent transitions are reported.
-- Rate-limited, opt-in webcam evidence capture via optional OpenCV. Failed events are still logged when a camera is unavailable, busy, or disabled.
-- `TripWire_Vault/` evidence layout on a verified external volume, JSONL + CSV event logs, a local metadata-only fallback queue, and an optional explicitly enabled local image fallback.
-- A Tkinter dashboard for agent control, recent events/evidence, storage configuration and write testing, camera testing, and OS-aware protection guidance.
-- Read-only host/BitLocker/TPM/Secure Boot checks and a separately launched, interactive PowerShell BitLocker setup script. Firmware/UEFI settings remain a vendor-specific manual step.
+- **Headless Agent & CLI (`tripwire` and `tripwire-agent`):**
+  - Windows Security log polling for failed/successful interactive logons and workstation lock/unlock events (`4625`, `4624`, `4800`, `4801`), with off-hours and recent-failure correlation flags (`off_hours`, `success_after_recent_failure`).
+  - Linux auth-log monitoring for common SSH/PAM failures and successes, sysfs detection of USB/removable block-device arrival/removal (even before mounting), and external-mount detection.
+  - USB storage arrival/removal monitoring on Windows and Linux, plus external-mount detection on Linux/macOS. Devices already attached at startup are baselined so only subsequent transitions are reported.
+  - Rate-limited, opt-in webcam evidence capture via optional OpenCV. Failed events are always logged even when the camera is disabled, busy, covered, or unavailable.
+  - Verified external vault layout (`TripWire_Vault/`) with JSONL, CSV, and per-event JSON records, plus a local metadata-only fallback queue when the external drive is disconnected.
+- **Desktop Companion App (`TripWire OS`):**
+  - **Overview:** start/stop the session agent, install/verify/remove the Windows run-at-sign-in scheduled task, inspect agent logs, toggle opt-in webcam capture, and run a test capture.
+  - **Evidence:** filter recent events by type or date (`YYYY-MM-DD`), inspect JSON metadata, preview captured images (with optional Pillow), and open the vault folder.
+  - **Storage:** scan candidate external drives, lock onto volume label/UUID/serial, run a write test, and initialize/verify `TripWire_Vault/`.
+  - **Protection:** run read-only OS/device/TPM/Secure Boot/BitLocker/FileVault/LUKS checks, view the manual UEFI/BIOS boot-protection checklist, and launch the guarded Windows BitLocker helper when all pre-flight checks pass.
+  - **Updates:** check GitHub Releases directly from inside the app, view release notes and SHA-256 checksums, download and strictly verify assets against `SHA256SUMS.txt`, and install updates automatically.
 
-**Session boundary:** the bundled Windows task runs as the interactive user so camera permissions can work. It does not run before the first user sign-in, and an OS privacy switch, locked desktop, camera contention, or missing permission may prevent a frame. Windows Security events discovered from just before agent startup are logged but deliberately not photographed later (that would misattribute the current frame to a past event). On first run, the Linux auth-log tailer starts at the end of existing log files rather than replaying history; USB monitors likewise baseline devices already connected. This foundation does not install a privileged pre-logon service; do not treat it as complete pre-boot/pre-login surveillance.
+**Session boundary:** the bundled Windows task runs as the interactive user so session-bound camera permissions can work. It does not run before the first user sign-in, and an OS privacy switch, locked desktop, camera contention, or missing permission may prevent a frame. Windows Security events discovered from before agent startup are logged without misattributing a later camera frame. This suite does not install a privileged pre-logon service.
 
-## Layout
+## Repository layout
 
 ```text
 src/tripwire/
   cli.py, config.py, models.py
-  core/             event orchestration, cooldowns and camera capture
+  core/             event engine, cooldowns, camera capture, and GitHub SHA-256 updater
   monitors/         Windows Security/USB and Linux auth/USB/mount detectors
-  storage/          external-volume verification, vault and fallback queue
-  hardening/        read-only OS/device checks and guidance
-  ui/               Tkinter desktop companion
-  scripts/          guarded PowerShell helpers
- tests/
+  storage/          external-volume verification, TripWire_Vault, and fallback queue
+  hardening/        read-only OS/device checks and guarded BitLocker launcher
+  ui/               Tkinter desktop companion app
+  scripts/          guarded PowerShell helpers (BitLocker + Windows scheduled task)
+docs/               GitHub Pages downloads and releases hub (live-synced with GitHub Releases)
+scripts/            PyInstaller entry point for standalone Windows releases
+tests/              unit tests for config, engine, monitors, storage, and updater
+.github/workflows/  CI tests, SHA-256 signed release pipeline, and GitHub Pages deployment
 ```
 
-The monitor, storage, and event types are deliberately pluggable. Additional detectors can implement `BaseMonitor.poll()`, and alert/storage backends can be added without coupling them to the UI.
+The monitor, storage, and event layers are pluggable. Additional detectors can implement `BaseMonitor.poll()`, and new alert or storage backends can be added without coupling them to the UI.
 
-## Install and run
+## Download and install
 
-Python 3.10 or newer is required. Tkinter is included with many Python distributions (on Debian/Ubuntu it may need the `python3-tk` package). From a clone:
+### Option 1: Standalone Windows Release (no Python required)
+
+1. Open the beginner-friendly downloads page at https://rauell1.github.io/tripwire-os/ (or [GitHub Releases](https://github.com/rauell1/tripwire-os/releases)).
+2. Download the latest `TripWireOS-vX.Y.Z-windows-x64.exe` and `SHA256SUMS.txt`.
+3. Verify the SHA-256 checksum in PowerShell:
+
+```powershell
+Get-FileHash .\TripWireOS-v1.0.0-windows-x64.exe -Algorithm SHA256
+```
+
+4. Double-click `TripWireOS-v1.0.0-windows-x64.exe` to open the Desktop Companion App.
+
+### Option 2: Python package (Windows, Linux, macOS)
+
+Python 3.10 or newer is required. Tkinter is included with most Python distributions (on Debian/Ubuntu, install `python3-tk` if needed).
 
 ```bash
 python -m venv .venv
@@ -49,54 +78,72 @@ python -m venv .venv
 # Linux/macOS: source .venv/bin/activate
 python -m pip install -e .
 # Optional webcam capture and JPEG preview support:
-python -m pip install -e '.[camera,preview]'
+python -m pip install -e ".[camera,preview]"
 tripwire init
 tripwire status
 tripwire gui
 ```
 
-Or run from a checkout with `PYTHONPATH=src python -m tripwire ...` (PowerShell: `$env:PYTHONPATH='src'; python -m tripwire ...`). `tripwire init --config PATH` writes a fresh config without overwriting an existing one. The default config is under `%APPDATA%\TripWire\config.json` on Windows, `$XDG_CONFIG_HOME/tripwire/config.json` (or `~/.config/tripwire/config.json`) on Linux/macOS. Runtime state and queued metadata are stored in the OS user's state directory.
+Or run directly from a checkout with `PYTHONPATH=src python -m tripwire ...` (PowerShell: `$env:PYTHONPATH='src'; python -m tripwire ...`).
 
-To choose a vault, set `storage.mount_path` to the **mounted volume root** (for example `E:\` or `/media/alex/SECURE_USB`), not the `TripWire_Vault` subfolder. Set `expected_label` or `expected_uuid` for the selected volume; the storage picker fills these when the OS exposes them. By default Windows, Linux, and macOS all require a matching configured volume identity (Windows uses the volume label/serial, Linux the filesystem label/UUID, macOS the volume label/UUID). macOS also requires a volume mounted directly under `/Volumes`. The explicit `allow_unverified_mount` override only relaxes identity matching while still requiring a mounted, non-system volume. This avoids silently writing evidence to an unmounted directory or a different disk. POSIX writes use directory descriptors rooted on the verified filesystem; on Windows, file writes verify the opened handle's volume serial before writing payload bytes, so a stale drive letter cannot redirect a camera frame to the system disk. The vault is created as:
+## External storage vault (`TripWire_Vault/`)
+
+Set `storage.mount_path` to the **mounted volume root** (for example `E:\` or `/media/alex/SECURE_USB`), not the `TripWire_Vault` subfolder. Set `expected_label` or `expected_uuid` for the selected volume; the **Storage** tab fills these automatically when exposed by the OS.
+
+By default Windows, Linux, and macOS all require a matching configured volume identity (Windows uses the volume label/serial, Linux uses the filesystem label/UUID, macOS uses the volume label/UUID under `/Volumes`). On Windows, file writes verify the opened handle's volume serial before writing payload bytes so a stale drive letter cannot redirect a capture to the system disk.
 
 ```text
 <mounted-volume>/TripWire_Vault/
-  captures/                 timestamped JPEGs (only when opted in)
-  logs/events.jsonl         structured append-only event stream
-  logs/events.csv           spreadsheet-friendly index
+  captures/                    timestamped JPEGs (only when opted in)
+  logs/events.jsonl            structured append-only event stream
+  logs/events.csv              spreadsheet-friendly index
   logs/events/<event-id>.json  canonical per-event records
 ```
 
-Use the **Storage** tab to select a volume, save its identity, run a write test, and create/verify the vault. When it is absent, event metadata is queued in the OS user's local TripWire state directory. No images are stored locally unless `camera.allow_capture_without_external_storage` is explicitly set to `true`.
+When the external drive is unplugged, event metadata is queued in the OS user's local TripWire state directory and flushed when the verified drive returns. No images are saved locally unless `camera.allow_capture_without_external_storage` is explicitly set to `true`.
 
-## Agent and CLI
+## Agent and CLI commands
 
 ```bash
-tripwire agent                 # foreground monitor; Ctrl+C stops it
-tripwire agent --once          # poll once and exit
-tripwire agent --dry-run       # print detector output; no evidence writes/camera use
-tripwire vault check           # verify configured external volume and free space
-tripwire vault init            # create/verify vault folders on that volume
-tripwire protection-check      # read-only OS/device protection report
+tripwire init                          # create a safe-default config.json
+tripwire agent                         # run the foreground monitor (Ctrl+C to stop)
+tripwire-agent --once                  # alias for 'tripwire agent --once'
+tripwire agent --dry-run               # print detector output without writing evidence or using camera
+tripwire status                        # show config, vault, and host protection status
+tripwire vault check --write-test      # verify configured external volume, space, and write access
+tripwire vault init                    # create/verify TripWire_Vault folders on that volume
+tripwire protection-check              # read-only OS/device encryption and boot-protection report
 tripwire test-event LOGIN_FAILED --dry-run
-tripwire gui
+tripwire update                        # check GitHub Releases and SHA-256 checksums
+tripwire update --apply                # download, verify SHA-256, and install the latest release
+tripwire gui                           # open the TripWire OS desktop companion
 ```
 
-Windows Security log access may require membership in **Event Log Readers** or an elevated terminal. A configured Linux auth log may require suitable read permissions. Configure logon auditing where needed (Windows audit policy / distro PAM and journald/syslog). The desktop webcam test writes to a verified vault by default; the explicit local-capture fallback is honored only if separately enabled in config. OpenCV camera access is optional and still subject to device permissions, privacy switches, session state, and camera contention.
+Windows Security log access may require membership in **Event Log Readers** or an elevated terminal. For per-user Windows startup, use the **Run at sign-in** button in the app or run `src/tripwire/scripts/install-agent-task.ps1` in PowerShell. It registers an interactive current-user `AtLogOn` scheduled task (supporting both Python installs and the standalone `.exe`), and `uninstall-agent-task.ps1` removes it after confirmation.
 
-For per-user Windows startup, open an elevated or ordinary PowerShell prompt as appropriate and run the packaged `install-agent-task.ps1` from the `src/tripwire/scripts/` directory. It registers an **interactive current-user AtLogOn** task, not a SYSTEM service, so session-bound camera permissions can work. `uninstall-agent-task.ps1` removes it after confirmation. The app can launch/manage an agent process for the current session; scheduled-task installation is kept explicit.
+## Direct GitHub updates and SHA-256 signing
+
+Every tagged release (`v*`) is built by GitHub Actions with:
+
+- A `SHA256SUMS.txt` manifest covering every release artifact (`.exe`, `.whl`, `.tar.gz`).
+- GitHub Build Provenance Attestations (`actions/attest-build-provenance`).
+- Automatic publication to the GitHub Pages hub (https://rauell1.github.io/tripwire-os/), which reads live release metadata and checksums directly from GitHub so the app, GitHub Releases, and web downloads page are always in sync.
+
+Starting from `v1.0.0`, users can update directly from GitHub via the **Updates** tab in the Desktop App or `tripwire update --apply`. The updater refuses to install any file whose SHA-256 checksum is missing or does not match `SHA256SUMS.txt`.
 
 ## Physical boot protection and BitLocker safety
 
-`tripwire protection-check` and the app's **Protection** tab inspect capabilities first. On Windows they report the edition, administrator status, TPM readiness, BitLocker state, and Secure Boot status when PowerShell and the relevant cmdlets are available. The BitLocker helper is **Windows-only** and refuses unsupported Home editions, missing/unready TPM, an existing encrypted system volume, or a recovery-key path on the system drive. It requires two typed confirmations, writes the recovery password to a user-selected non-system-drive file **before** asking BitLocker to begin encryption, then displays the key in its dedicated PowerShell window. Keep another secure copy offline; a plaintext recovery-key file is sensitive, and removable media can be lost. Do not store the only key with the encrypted laptop.
+`tripwire protection-check` and the app's **Protection** tab inspect host capabilities first. On Windows they report the edition, administrator status, TPM readiness, BitLocker state, and Secure Boot status.
 
-The helper never clears TPM, changes firmware settings, disables boot paths, or silently enables encryption. Review BitLocker status and recovery safeguards before proceeding; keep the laptop powered and allow encryption to complete. If encryption fails after the key is saved, the recovery file remains and the script reports the state. If the key file cannot be written/read back, the helper attempts to remove the newly created protector before stopping. Windows Home or unsupported hardware receives guidance rather than broken commands. Linux/macOS guidance points to LUKS/FileVault status checks and recommends a unique UEFI supervisor password, Secure Boot where supported, restricting external boot after recovery media is prepared, and keeping firmware/recovery credentials safely offline. BIOS/UEFI settings are device-specific and must be changed manually using the manufacturer's instructions.
+The BitLocker helper (`src/tripwire/scripts/enable-bitlocker.ps1`) is **Windows-only** and refuses unsupported Home editions, missing/unready TPM, an already encrypted system volume, or a recovery-key path on the system drive. It requires two typed confirmations, writes and verifies the recovery password on a separate non-system volume **before** asking BitLocker to begin encryption, and displays the recovery password in its dedicated PowerShell window.
 
-## Configuration and expansion
+The helper never clears TPM, changes firmware settings, disables boot paths, or silently enables encryption. On Windows Home, Linux, and macOS, TripWire explains why BitLocker is not applicable and provides clean OS-appropriate guidance (Device Encryption, LUKS/dm-crypt, FileVault, and manual UEFI/BIOS password and Secure Boot practices).
 
-The full schema is shown in `config.example.json`. Camera capture defaults off and is limited by event-type cooldown. Repeated `LOGIN_FAILED` events are coalesced for the configured `event_log_cooldown_seconds` (default ten seconds) into a burst-summary record with suppressed count and usernames; set it to zero to log every attempt. `off_hours_start`/`off_hours_end` annotate events in local time; a successful logon/unlock within the configured correlation window after a failure gets a `success_after_recent_failure` risk flag. JSON/CSV logs include event time, type, host, user, OS, source/network detail when available, camera outcome, evidence path, risk flags and detector details.
+## Configuration and scaling
 
-Future adapters can add encrypted evidence archives, signed event chains, retention policies, remote sync, SIEM/webhook alerting, or additional OS audit sources. Those should preserve opt-in controls, avoid putting secrets in logs, and clearly distinguish unavailable telemetry from a clean result.
+The full configuration schema is documented in `config.example.json`. Repeated `LOGIN_FAILED` events are coalesced for `event_log_cooldown_seconds` (default `10`, set `0` to log every attempt) into a burst-summary record. `off_hours_start` and `off_hours_end` annotate events in local time, and successful logons/unlocks within `correlation_window_seconds` after a failure receive the `success_after_recent_failure` risk flag.
+
+To scale TripWire OS further, add new `BaseMonitor` implementations (for scheduled-task changes, suspicious processes, or browser/file integrity checks) or add storage/alert adapters (encrypted evidence archives, hash-chained audit logs, remote sync, or SIEM/webhook notifications) while keeping opt-in privacy defaults intact.
 
 ## Tests
 

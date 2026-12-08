@@ -5,6 +5,7 @@ from __future__ import annotations
 import os
 import shutil
 import subprocess
+import sys
 from importlib import resources
 from pathlib import Path
 
@@ -14,7 +15,11 @@ class HardeningError(RuntimeError):
 
 
 def bitlocker_script_path() -> Path:
-    """Locate the installed package resource (also works from a source checkout)."""
+    """Locate the installed package resource (works from source, wheel, and frozen exe)."""
+    if getattr(sys, "frozen", False) and hasattr(sys, "_MEIPASS"):
+        bundled = Path(getattr(sys, "_MEIPASS")) / "tripwire" / "scripts" / "enable-bitlocker.ps1"
+        if bundled.is_file():
+            return bundled
     try:
         path = resources.files("tripwire").joinpath("scripts", "enable-bitlocker.ps1")
         resolved = Path(str(path))
