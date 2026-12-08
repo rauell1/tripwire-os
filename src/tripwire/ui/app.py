@@ -21,7 +21,7 @@ from typing import Any
 from .. import __version__
 from ..config import AppConfig, default_state_dir, load_config, save_config
 from ..core.camera import CameraCapture
-from ..core.process import hidden_subprocess_kwargs
+from ..core.process import clean_pyinstaller_env, hidden_subprocess_kwargs
 from ..core.updater import (
     PAGES_URL,
     RELEASES_PAGE_URL,
@@ -1017,7 +1017,7 @@ class TripWireApp:
             self.state_dir.mkdir(parents=True, exist_ok=True)
             log_path = self.state_dir / "agent-console.log"
             self.agent_log_handle = log_path.open("a", encoding="utf-8")
-            env = os.environ.copy()
+            env = clean_pyinstaller_env()
             if is_frozen_executable():
                 command = [sys.executable, "agent", "--config", str(self.config_path)] if self.config_path else [sys.executable, "agent"]
             else:

@@ -131,7 +131,7 @@ class UpdaterTests(unittest.TestCase):
     def test_hidden_subprocess_kwargs_hides_windows_console(self) -> None:
         import os
         import subprocess
-        from tripwire.core.process import hidden_subprocess_kwargs
+        from tripwire.core.process import clean_pyinstaller_env, hidden_subprocess_kwargs
 
         kwargs = hidden_subprocess_kwargs()
         if os.name == "nt":
@@ -139,6 +139,14 @@ class UpdaterTests(unittest.TestCase):
             self.assertIn("startupinfo", kwargs)
         else:
             self.assertEqual(kwargs, {})
+
+        cleaned = clean_pyinstaller_env({
+            "PATH": "C:\\Windows",
+            "_MEIPASS2": "C:\\Temp\\_MEI123",
+            "_PYI_ARCHIVE_FILE": "C:\\TripWire.exe",
+            "TCL_LIBRARY": "C:\\Temp\\_MEI123\\tcl",
+        })
+        self.assertEqual(cleaned, {"PATH": "C:\\Windows"})
 
 
 if __name__ == "__main__":

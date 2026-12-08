@@ -20,7 +20,7 @@ from pathlib import Path
 from typing import Any, Callable
 
 from .. import __version__
-from .process import hidden_subprocess_kwargs
+from .process import clean_pyinstaller_env, hidden_subprocess_kwargs
 
 GITHUB_OWNER = "rauell1"
 GITHUB_REPO = "tripwire-os"
@@ -374,6 +374,8 @@ def apply_update(
             "  if (-not (Get-Process -Id $pidToWait -ErrorAction SilentlyContinue)) { break }\n"
             "  Start-Sleep -Milliseconds 500\n"
             "}\n"
+            "Start-Sleep -Milliseconds 800\n"
+            "Get-ChildItem Env: | Where-Object { $_.Name -eq '_MEIPASS2' -or $_.Name -like '_PYI_*' -or $_.Name -eq 'TCL_LIBRARY' -or $_.Name -eq 'TK_LIBRARY' } | ForEach-Object { Remove-Item ('Env:' + $_.Name) -ErrorAction SilentlyContinue }\n"
             "if (Test-Path -LiteralPath $backup) { Remove-Item -LiteralPath $backup -Force -ErrorAction SilentlyContinue }\n"
             "if (Test-Path -LiteralPath $target) { Move-Item -LiteralPath $target -Destination $backup -Force }\n"
             "try {\n"
@@ -392,6 +394,7 @@ def apply_update(
             stdin=subprocess.DEVNULL,
             stdout=subprocess.DEVNULL,
             stderr=subprocess.DEVNULL,
+            env=clean_pyinstaller_env(),
             creationflags=flags,
         )
         return True, f"Verified update staged from {downloaded_file.name}. TripWire OS will close, swap the executable, and relaunch."
