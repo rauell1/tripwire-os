@@ -18,10 +18,10 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
-  deploy:
-    environment:
-      name: github-pages
-      url: ${{ steps.deployment.outputs.page_url }}
+  # Packaging and deploying are separate jobs so that "Re-run failed jobs"
+  # after a failed deploy reuses the uploaded site instead of uploading a
+  # second "github-pages" artifact, which deploy-pages refuses.
+  build:
     runs-on: ubuntu-latest
     steps:
       - name: Checkout repository
@@ -35,6 +35,13 @@ jobs:
         with:
           path: docs
 
+  deploy:
+    needs: build
+    environment:
+      name: github-pages
+      url: ${{ steps.deployment.outputs.page_url }}
+    runs-on: ubuntu-latest
+    steps:
       - name: Deploy to GitHub Pages
         id: deployment
         uses: actions/deploy-pages@v4
