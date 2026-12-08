@@ -83,7 +83,9 @@ jobs:
             --noconsole `
             --name $exeName `
             --paths src `
+            --icon src\tripwire\assets\tripwire.ico `
             --add-data "src\tripwire\scripts;tripwire\scripts" `
+            --add-data "src\tripwire\assets;tripwire\assets" `
             --hidden-import tripwire.ui.app `
             scripts\pyinstaller_entry.py
         env:
@@ -110,6 +112,8 @@ jobs:
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
 
       - name: Download build artifacts
         uses: actions/download-artifact@v4
@@ -125,6 +129,23 @@ jobs:
             TAG="${GITHUB_REF_NAME}"
           fi
           echo "value=${TAG}" >> "$GITHUB_OUTPUT"
+
+      - name: Write "What's changed"
+        env:
+          TAG: ${{ steps.tag.outputs.value }}
+        run: |
+          # Prefer hand-written notes in docs/release-notes/<tag>.md; otherwise
+          # list the commit subjects since the previous release tag.
+          NOTES_FILE="docs/release-notes/${TAG}.md"
+          if [ -f "$NOTES_FILE" ]; then
+            cp "$NOTES_FILE" whats-changed.md
+          else
+            if git rev-parse -q --verify "refs/tags/${TAG}" >/dev/null; then END="$TAG"; else END="HEAD"; fi
+            PREV=$(git describe --tags --abbrev=0 "${END}^" 2>/dev/null || true)
+            git log --no-merges --format='- %s' "${PREV:+${PREV}..}${END}" > whats-changed.md
+          fi
+          if [ ! -s whats-changed.md ]; then echo "- Maintenance release." > whats-changed.md; fi
+          cat whats-changed.md
 
       - name: Generate SHA256SUMS.txt
         working-directory: release-artifacts
@@ -146,6 +167,9 @@ jobs:
           ## TripWire OS ${TAG}
 
           Modular laptop intrusion detection and physical boot hardening suite.
+
+          ### What's changed
+          $(cat whats-changed.md)
 
           ### Downloads & Web Hub
           - Beginner-friendly downloads page: https://rauell1.github.io/tripwire-os/
