@@ -10,11 +10,76 @@ import json
 import os
 import subprocess
 import sys
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path
 
 THEME_CHOICES: tuple[str, ...] = ("light", "dark", "system")
 UI_SETTINGS_NAME = "ui-settings.json"
+
+# Accent colour presets. Each sets the accent roles for the light and dark
+# palettes; every combination is checked for WCAG AA contrast in the tests.
+ACCENTS: dict[str, dict] = {
+    "blue": {
+        "label": "Blue",
+        "light": {"accent": "#0369a1", "accent_hover": "#075985", "link": "#0369a1",
+                  "sidebar_accent": "#38bdf8", "select_bg": "#bae6fd", "select_text": "#0f172a"},
+        "dark": {"accent": "#0369a1", "accent_hover": "#075985", "link": "#38bdf8",
+                 "sidebar_accent": "#38bdf8", "select_bg": "#075985", "select_text": "#ffffff"},
+    },
+    "teal": {
+        "label": "Teal",
+        "light": {"accent": "#0f766e", "accent_hover": "#115e59", "link": "#0f766e",
+                  "sidebar_accent": "#2dd4bf", "select_bg": "#99f6e4", "select_text": "#0f172a"},
+        "dark": {"accent": "#0f766e", "accent_hover": "#115e59", "link": "#2dd4bf",
+                 "sidebar_accent": "#2dd4bf", "select_bg": "#115e59", "select_text": "#ffffff"},
+    },
+    "indigo": {
+        "label": "Indigo",
+        "light": {"accent": "#4338ca", "accent_hover": "#3730a3", "link": "#4338ca",
+                  "sidebar_accent": "#818cf8", "select_bg": "#c7d2fe", "select_text": "#0f172a"},
+        "dark": {"accent": "#4338ca", "accent_hover": "#3730a3", "link": "#a5b4fc",
+                 "sidebar_accent": "#818cf8", "select_bg": "#3730a3", "select_text": "#ffffff"},
+    },
+    "violet": {
+        "label": "Violet",
+        "light": {"accent": "#6d28d9", "accent_hover": "#5b21b6", "link": "#6d28d9",
+                  "sidebar_accent": "#a78bfa", "select_bg": "#ddd6fe", "select_text": "#0f172a"},
+        "dark": {"accent": "#6d28d9", "accent_hover": "#5b21b6", "link": "#c4b5fd",
+                 "sidebar_accent": "#a78bfa", "select_bg": "#5b21b6", "select_text": "#ffffff"},
+    },
+}
+ACCENT_CHOICES: tuple[str, ...] = tuple(ACCENTS)
+
+# Text size zooms fonts and the layout together, like a page zoom.
+TEXT_SIZES: dict[str, tuple[str, float]] = {
+    "normal": ("Normal", 1.0),
+    "large": ("Large", 1.12),
+    "larger": ("Larger", 1.25),
+}
+TEXT_SIZE_CHOICES: tuple[str, ...] = tuple(TEXT_SIZES)
+
+# Compact shrinks spacing more than text, for small laptop screens.
+DENSITIES: dict[str, tuple[str, float, float]] = {
+    "comfortable": ("Comfortable", 1.0, 1.0),
+    "compact": ("Compact", 0.92, 0.8),
+}
+DENSITY_CHOICES: tuple[str, ...] = tuple(DENSITIES)
+
+DEFAULT_UI_SETTINGS: dict = {
+    "theme": "light",
+    "accent": "blue",
+    "text_size": "normal",
+    "density": "comfortable",
+    "close_to_tray": False,
+    "setup_done": False,
+}
+
+
+def layout_factors(text_size: str, density: str) -> tuple[float, float]:
+    """(font zoom, spacing zoom) for a text size and density choice."""
+    text_zoom = TEXT_SIZES.get(text_size, TEXT_SIZES["normal"])[1]
+    _label, font_k, space_k = DENSITIES.get(density, DENSITIES["comfortable"])
+    return text_zoom * font_k, text_zoom * space_k
 
 
 @dataclass(frozen=True)
@@ -202,25 +267,49 @@ def system_prefers_dark() -> bool:
     return "dark" in scheme.casefold()
 
 
-def resolve_palette(choice: str, prefers_dark: bool | None = None) -> Palette:
-    """Pick the palette for a saved choice of system, light or dark."""
+def with_accent(palette: Palette, accent: str) -> Palette:
+    """The palette with an accent preset applied (unknown names keep it as is)."""
+    preset = ACCENTS.get(accent)
+    if not preset:
+        return palette
+    return replace(palette, **preset["dark" if palette.name == "dark" else "light"])
+
+
+def resolve_palette(choice: str, prefers_dark: bool | None = None, accent: str = "blue") -> Palette:
+    """Pick the palette for a saved choice of system, light or dark and an accent."""
     if choice == "dark":
-        return DARK
-    if choice == "light":
-        return LIGHT
-    dark = system_prefers_dark() if prefers_dark is None else prefers_dark
-    return DARK if dark else LIGHT
+        base = DARK
+    elif choice == "light":
+        base = LIGHT
+    else:
+        dark = system_prefers_dark() if prefers_dark is None else prefers_dark
+        base = DARK if dark else LIGHT
+    return with_accent(base, accent)
+
+
+_SETTING_CHOICES: dict[str, tuple] = {
+    "theme": THEME_CHOICES,
+    "accent": ACCENT_CHOICES,
+    "text_size": TEXT_SIZE_CHOICES,
+    "density": DENSITY_CHOICES,
+}
 
 
 def load_ui_settings(state_dir: Path) -> dict:
-    """Read saved desktop app preferences; missing or broken files give defaults."""
-    settings = {"theme": "light"}
+    """Read saved desktop app preferences; missing, broken or unknown values give defaults."""
+    settings = dict(DEFAULT_UI_SETTINGS)
     try:
         data = json.loads((Path(state_dir) / UI_SETTINGS_NAME).read_text(encoding="utf-8"))
     except (OSError, ValueError):
         return settings
-    if isinstance(data, dict) and data.get("theme") in THEME_CHOICES:
-        settings["theme"] = data["theme"]
+    if not isinstance(data, dict):
+        return settings
+    for key, choices in _SETTING_CHOICES.items():
+        if data.get(key) in choices:
+            settings[key] = data[key]
+    for key in ("close_to_tray", "setup_done"):
+        if isinstance(data.get(key), bool):
+            settings[key] = data[key]
     return settings
 
 

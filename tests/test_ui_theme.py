@@ -8,7 +8,11 @@ from dataclasses import fields
 from pathlib import Path
 
 from tripwire.ui.theme import (
+    ACCENT_CHOICES,
+    DEFAULT_UI_SETTINGS,
     THEME_CHOICES,
+    layout_factors,
+    with_accent,
     DARK,
     LIGHT,
     UI_SETTINGS_NAME,
@@ -52,10 +56,10 @@ TEXT_PAIRS = [
 
 class PaletteTests(unittest.TestCase):
     def test_every_text_colour_meets_wcag_aa(self) -> None:
-        for palette in (LIGHT, DARK):
+        for palette in [with_accent(base, accent) for base in (LIGHT, DARK) for accent in ACCENT_CHOICES]:
             for fg, bg in TEXT_PAIRS:
                 ratio = contrast_ratio(getattr(palette, fg), getattr(palette, bg))
-                with self.subTest(palette=palette.name, pair=f"{fg} on {bg}"):
+                with self.subTest(palette=palette.name, accent=palette.accent, pair=f"{fg} on {bg}"):
                     self.assertGreaterEqual(ratio, 4.5)
 
     def test_palettes_define_every_role_as_a_hex_colour(self) -> None:
@@ -77,21 +81,37 @@ class PaletteTests(unittest.TestCase):
         self.assertAlmostEqual(contrast_ratio("#777777", "#777777"), 1.0)
 
     def test_resolve_palette(self) -> None:
-        self.assertIs(resolve_palette("light"), LIGHT)
-        self.assertIs(resolve_palette("dark"), DARK)
-        self.assertIs(resolve_palette("system", prefers_dark=True), DARK)
-        self.assertIs(resolve_palette("system", prefers_dark=False), LIGHT)
+        self.assertEqual(resolve_palette("light"), LIGHT)
+        self.assertEqual(resolve_palette("dark"), DARK)
+        self.assertEqual(resolve_palette("system", prefers_dark=True), DARK)
+        self.assertEqual(resolve_palette("system", prefers_dark=False), LIGHT)
 
 
 class UiSettingsTests(unittest.TestCase):
     def test_round_trip_and_defaults(self) -> None:
         with tempfile.TemporaryDirectory() as directory:
             state = Path(directory)
-            self.assertEqual(load_ui_settings(state), {"theme": "light"})
+            self.assertEqual(load_ui_settings(state), DEFAULT_UI_SETTINGS)
             save_ui_settings(state, {"theme": "dark"})
-            self.assertEqual(load_ui_settings(state), {"theme": "dark"})
+            self.assertEqual(load_ui_settings(state)["theme"], "dark")
             save_ui_settings(state, {"theme": "system"})
-            self.assertEqual(load_ui_settings(state), {"theme": "system"})
+            self.assertEqual(load_ui_settings(state)["theme"], "system")
+            full = {"theme": "dark", "accent": "teal", "text_size": "larger", "density": "compact",
+                    "close_to_tray": True, "setup_done": True}
+            save_ui_settings(state, full)
+            self.assertEqual(load_ui_settings(state), full)
+
+    def test_unknown_values_fall_back_one_by_one(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            state = Path(directory)
+            save_ui_settings(state, {"theme": "dark", "accent": "neon", "text_size": 3, "close_to_tray": "yes"})
+            loaded = load_ui_settings(state)
+            self.assertEqual(loaded["theme"], "dark")
+            self.assertEqual(loaded["accent"], "blue")
+            self.assertEqual(loaded["text_size"], "normal")
+            self.assertFalse(loaded["close_to_tray"])
+            (state / UI_SETTINGS_NAME).write_text("[1, 2]", encoding="utf-8")
+            self.assertEqual(load_ui_settings(state), DEFAULT_UI_SETTINGS)
 
     def test_light_comes_first(self) -> None:
         self.assertEqual(THEME_CHOICES[0], "light")
@@ -103,6 +123,25 @@ class UiSettingsTests(unittest.TestCase):
             self.assertEqual(load_ui_settings(state)["theme"], "light")
             (state / UI_SETTINGS_NAME).write_text('{"theme": "purple"}', encoding="utf-8")
             self.assertEqual(load_ui_settings(state)["theme"], "light")
+
+
+
+class AccentAndLayoutTests(unittest.TestCase):
+    def test_accents_change_only_accent_roles(self) -> None:
+        teal = with_accent(LIGHT, "teal")
+        self.assertNotEqual(teal.accent, LIGHT.accent)
+        self.assertEqual(teal.bg, LIGHT.bg)
+        self.assertEqual(teal.bad, LIGHT.bad)
+        self.assertIs(with_accent(LIGHT, "unknown"), LIGHT)
+        self.assertEqual(resolve_palette("dark", accent="violet").link, with_accent(DARK, "violet").link)
+
+    def test_layout_factors(self) -> None:
+        self.assertEqual(layout_factors("normal", "comfortable"), (1.0, 1.0))
+        font, space = layout_factors("normal", "compact")
+        self.assertLess(space, font)
+        self.assertLess(font, 1.0)
+        self.assertGreater(layout_factors("larger", "comfortable")[0], layout_factors("large", "comfortable")[0])
+        self.assertEqual(layout_factors("bogus", "bogus"), (1.0, 1.0))
 
 
 if __name__ == "__main__":

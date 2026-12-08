@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import math
 import sys
 import tkinter as tk
 from tkinter import ttk
@@ -43,6 +44,14 @@ def draw_nav_icon(canvas: tk.Canvas, key: str, color: str, size: int) -> None:
     elif key == "updates":  # circular arrow
         canvas.create_arc(*p(3, 3, 15, 15), start=40, extent=280, style="arc", outline=color, width=w)
         canvas.create_polygon(*p(15.5, 2.5, 15.5, 8, 10.5, 6.5), fill=color, outline=color)
+    elif key == "settings":  # gear: ring with eight teeth
+        for index in range(8):
+            angle = index * math.pi / 4
+            x1, y1 = 9 + 5.2 * math.cos(angle), 9 + 5.2 * math.sin(angle)
+            x2, y2 = 9 + 7.6 * math.cos(angle), 9 + 7.6 * math.sin(angle)
+            canvas.create_line(*p(x1, y1, x2, y2), fill=color, width=max(2, round(2.2 * s)), capstyle="round")
+        canvas.create_oval(*p(3.8, 3.8, 14.2, 14.2), outline=color, width=w)
+        canvas.create_oval(*p(7, 7, 11, 11), outline=color, width=w)
     else:
         canvas.create_oval(*p(5, 5, 13, 13), outline=color, width=w)
 

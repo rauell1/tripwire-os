@@ -12,17 +12,20 @@ import threading
 import time
 import tkinter as tk
 import webbrowser
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from importlib import resources
 from pathlib import Path
 from tkinter import filedialog, messagebox, ttk
 from typing import Any, Callable
 
 from .. import __version__
-from ..config import default_state_dir, load_config, save_config
+from ..config import MonitorSettings, default_config_path, default_state_dir, load_config, save_config
 from ..core.camera import CameraCapture
 from ..core.instance import agent_is_running, clear_stop_request, read_agent_status, request_agent_stop
+from ..core.assets import asset_path
+from ..core.notify import send_desktop_notification
 from ..core.process import clean_pyinstaller_env, hidden_subprocess_kwargs
+from ..core.wintray import TrayIcon, tray_supported
 from ..core.updater import (
     PAGES_URL,
     RELEASES_PAGE_URL,
@@ -40,8 +43,24 @@ from ..hardening.profile import HostProtectionProfile, inspect_host
 from ..models import TripWireEvent
 from ..storage.vault import VaultStorage
 from ..storage.volume import VolumeStatus, candidate_mounts
-from .theme import THEME_CHOICES, LIGHT, Palette, load_ui_settings, resolve_palette, save_ui_settings
+from ..core.export import write_csv, write_pdf
+from .about import build_diagnostics
+from .evidence import daily_counts, in_date_range, is_risky, parse_day, record_matches
+from .fonts import F, M, init_fonts, set_font_zoom
+from .theme import (
+    ACCENTS,
+    DENSITIES,
+    LIGHT,
+    TEXT_SIZES,
+    THEME_CHOICES,
+    Palette,
+    layout_factors,
+    load_ui_settings,
+    resolve_palette,
+    save_ui_settings,
+)
 from .widgets import ScrollablePage, draw_nav_icon
+from .viewer import PhotoViewer
 
 EVENT_LABELS: dict[str, str] = {
     "LOGIN_FAILED": "Wrong Password Attempt",
@@ -94,6 +113,7 @@ NAV_PAGES: list[tuple[str, str, str]] = [
     ("evidence", "Evidence", "Browse detected login attempts, USB events, and captured photos"),
     ("protection", "Protection", "Inspect BitLocker, TPM, Secure Boot, FileVault, and LUKS readiness"),
     ("updates", "Updates", "Check GitHub Releases and install SHA-256 verified updates"),
+    ("settings", "Settings", "Appearance, desktop alerts, window behaviour, and help"),
 ]
 
 
@@ -273,37 +293,10 @@ EVIDENCE_FILTER_CODES: tuple[str, ...] = (
 )
 
 # Pages that scroll when the window is shorter than their content.
-SCROLLING_PAGES = frozenset({"overview", "rules", "storage"})
+SCROLLING_PAGES = frozenset({"overview", "rules", "storage", "settings"})
 SHORTCUT_PREFIX = "Cmd+" if sys.platform == "darwin" else "Ctrl+"
 # A Basic Multilingual Plane glyph: Tk 8.6 cannot draw emoji reliably.
 PHOTO_MARK = "◉"
-
-_FONTS: dict[str, str] = {"ui": "Segoe UI", "mono": "Consolas"}
-
-
-def init_fonts(root: tk.Misc) -> None:
-    """Choose the UI and monospace font families for this OS."""
-    if sys.platform == "win32":
-        _FONTS.update(ui="Segoe UI", mono="Consolas")
-        return
-    from tkinter import font as tkfont
-
-    try:
-        _FONTS["ui"] = tkfont.nametofont("TkDefaultFont", root=root).actual("family")
-        _FONTS["mono"] = tkfont.nametofont("TkFixedFont", root=root).actual("family")
-    except (tk.TclError, TypeError):
-        pass
-
-
-def F(size: int, weight: str = "normal") -> tuple[str, int, str]:
-    """UI font tuple."""
-    return (_FONTS["ui"], size, weight)
-
-
-def M(size: int) -> tuple[str, int]:
-    """Monospace font tuple."""
-    return (_FONTS["mono"], size)
-
 
 def enable_dpi_awareness() -> None:
     """Ask Windows to render the app at the display's real resolution.
@@ -347,15 +340,7 @@ def set_app_user_model_id() -> None:
 
 
 def _asset_path(name: str) -> Path | None:
-    if getattr(sys, "frozen", False) and hasattr(sys, "_MEIPASS"):
-        bundled = Path(getattr(sys, "_MEIPASS")) / "tripwire" / "assets" / name
-        if bundled.is_file():
-            return bundled
-    try:
-        candidate = Path(str(resources.files("tripwire").joinpath("assets", name)))
-    except Exception:
-        return None
-    return candidate if candidate.is_file() else None
+    return asset_path(name)
 
 
 def set_window_icon(window: tk.Misc) -> None:
@@ -389,6 +374,21 @@ def window_sizes(scale: float, screen_width: int, screen_height: int) -> tuple[i
     width = max(min_width, min(int(round(1180 * scale)), usable_width))
     height = max(min_height, min(int(round(800 * scale)), usable_height))
     return width, height, min_width, min_height
+
+
+THUMB_SIZE = (42, 28)
+
+
+def pillow_available() -> bool:
+    """True when Pillow can be imported, so photo thumbnails and the viewer work."""
+    try:
+        import importlib
+
+        importlib.import_module("PIL.Image")
+        importlib.import_module("PIL.ImageTk")
+    except Exception:
+        return False
+    return True
 
 
 def format_local_time(timestamp: str | None) -> str:
@@ -775,6 +775,9 @@ class UpdateProgressDialog:
 class TripWireApp:
     """Desktop control center with sidebar navigation, light and dark themes, and verified updates."""
 
+    # Tests turn this off so the first-run guide does not open over them.
+    SHOW_SETUP_ON_FIRST_RUN = True
+
     def __init__(self, root: tk.Tk, config_path: str | Path | None = None) -> None:
         self.root = root
         self.config_path = Path(config_path).expanduser() if config_path else None
@@ -787,6 +790,11 @@ class TripWireApp:
         self.profile: HostProtectionProfile | None = None
         self._events_by_id: dict[str, dict[str, Any]] = {}
         self._preview_image = None
+        self._thumb_cache: dict[str, Any] = {}
+        self._thumb_failed: set[str] = set()
+        self._thumb_busy = False
+        self._viewer: PhotoViewer | None = None
+        self._export_dialog: tk.Toplevel | None = None
         self._latest_update: UpdateCheckResult | None = None
         self._update_busy = False
         self._candidate_items: list[dict[str, str]] = []
@@ -809,15 +817,18 @@ class TripWireApp:
         self._rules_snapshot: tuple = ()
         self._rules_saved_message = ""
         self._advanced_storage_open = False
+        self._tray: TrayIcon | None = None
+        self._tray_hint_shown = False
 
         init_fonts(root)
         self.scale = max(1.0, float(root.winfo_fpixels("1i")) / 96.0)
         self.ui_settings = load_ui_settings(self.state_dir)
-        self.p: Palette = resolve_palette(self.ui_settings["theme"])
+        self._apply_layout_settings()
+        self.p: Palette = resolve_palette(self.ui_settings["theme"], accent=self.ui_settings["accent"])
 
         self.root.title(f"TripWire OS v{__version__}")
         width, height, min_width, min_height = window_sizes(
-            self.scale, self.root.winfo_screenwidth(), self.root.winfo_screenheight())
+            self.scale * self._font_zoom, self.root.winfo_screenwidth(), self.root.winfo_screenheight())
         self.root.geometry(f"{width}x{height}")
         self.root.minsize(min_width, min_height)
         set_window_icon(self.root)
@@ -826,6 +837,8 @@ class TripWireApp:
         self._bind_shortcuts()
         self._show_page("overview")
         self._refresh_all()
+        if self.SHOW_SETUP_ON_FIRST_RUN and self._needs_setup_guide():
+            self.root.after(700, self._open_setup_guide)
         self.root.after(1800, self._silent_update_check)
         self.root.after(5000, self._periodic_refresh)
         self.root.protocol("WM_DELETE_WINDOW", self._on_close)
@@ -835,8 +848,42 @@ class TripWireApp:
     # ------------------------------------------------------------------
 
     def px(self, value: float) -> int:
-        """Scale a design size in pixels for the current display DPI."""
-        return int(round(value * self.scale))
+        """Scale a design size in pixels for the display DPI and the layout settings."""
+        return int(round(value * self.scale * self._space_zoom))
+
+    def _apply_layout_settings(self) -> None:
+        self._font_zoom, self._space_zoom = layout_factors(self.ui_settings["text_size"], self.ui_settings["density"])
+        set_font_zoom(self._font_zoom)
+
+    def _save_ui_settings(self) -> None:
+        try:
+            save_ui_settings(self.state_dir, self.ui_settings)
+        except OSError:
+            pass
+
+    def _set_ui_setting(self, key: str, value: Any) -> bool:
+        """Save an appearance setting and redraw the window. Returns False if cancelled."""
+        if self.ui_settings.get(key) == value:
+            return True
+        redraw = key in ("theme", "accent", "text_size", "density")
+        if redraw and self._update_busy:
+            return False
+        if redraw and self._rules_dirty() and not messagebox.askyesno(
+            "Unsaved changes",
+            "Changing how the app looks reloads the window and discards unsaved changes on Rules & Camera. Continue?",
+            parent=self.root,
+        ):
+            return False
+        self.ui_settings[key] = value
+        self._save_ui_settings()
+        if redraw:
+            self._apply_layout_settings()
+            self.p = resolve_palette(self.ui_settings["theme"], accent=self.ui_settings["accent"])
+            _w, _h, min_width, min_height = window_sizes(
+                self.scale * self._font_zoom, self.root.winfo_screenwidth(), self.root.winfo_screenheight())
+            self.root.minsize(min_width, min_height)
+            self._rebuild_ui()
+        return True
 
     def _configure_style(self) -> None:
         p = self.p
@@ -865,7 +912,8 @@ class TripWireApp:
         style.configure("Page.TLabel", background=p.bg, foreground=p.text, font=F(10))
         style.configure("PageSub.TLabel", background=p.bg, foreground=p.text_muted, font=F(9))
 
-        for name, bg in (("TCheckbutton", p.surface), ("Page.TCheckbutton", p.bg)):
+        for name, bg in (("TCheckbutton", p.surface), ("Page.TCheckbutton", p.bg), ("TRadiobutton", p.surface),
+                         ("Page.TRadiobutton", p.bg)):
             style.configure(name, background=bg, foreground=p.text, font=F(10), indicatorbackground=p.input_bg,
                             indicatorforeground=p.accent, indicatorrelief="flat", focusthickness=1,
                             indicatorsize=self.px(13), indicatormargin=(0, 0, self.px(8), 0),
@@ -873,6 +921,14 @@ class TripWireApp:
             style.map(name, background=[("active", bg), ("disabled", bg)],
                       foreground=[("disabled", p.disabled_text)],
                       indicatorbackground=[("selected", p.input_bg), ("active", p.input_bg)])
+
+        style.configure("Segment.Toolbutton", background=p.button_bg, foreground=p.text, font=F(9),
+                        padding=(self.px(14), self.px(6)), relief="solid", borderwidth=1, bordercolor=p.border_strong,
+                        anchor="center")
+        style.map("Segment.Toolbutton",
+                  background=[("selected", p.accent), ("active", p.button_hover)],
+                  foreground=[("selected", p.accent_text)],
+                  bordercolor=[("selected", p.accent)])
 
         button_common = {"padding": (self.px(12), self.px(6)), "font": F(9), "relief": "solid", "borderwidth": 1,
                          "focusthickness": 1, "focuscolor": p.accent}
@@ -917,6 +973,7 @@ class TripWireApp:
         style.configure("Treeview", rowheight=self.px(28), font=F(9), background=p.surface, foreground=p.text,
                         fieldbackground=p.surface, bordercolor=p.border, lightcolor=p.surface, darkcolor=p.surface)
         style.map("Treeview", background=[("selected", p.select_bg)], foreground=[("selected", p.select_text)])
+        style.configure("Evidence.Treeview", rowheight=max(self.px(28), self.px(THUMB_SIZE[1] + 8)))
         style.configure("Treeview.Heading", font=F(9, "bold"), background=p.surface_alt, foreground=p.text_muted,
                         bordercolor=p.border, lightcolor=p.surface_alt, darkcolor=p.surface_alt, relief="flat",
                         padding=(self.px(6), self.px(5)))
@@ -1014,21 +1071,8 @@ class TripWireApp:
         var.set(text)
 
     def _set_theme(self, choice: str) -> None:
-        if choice not in THEME_CHOICES or self._update_busy:
-            return
-        if self._rules_dirty() and not messagebox.askyesno(
-            "Unsaved changes",
-            "Changing the theme reloads the window and discards unsaved changes on Rules & Camera. Continue?",
-            parent=self.root,
-        ):
-            return
-        self.ui_settings["theme"] = choice
-        try:
-            save_ui_settings(self.state_dir, self.ui_settings)
-        except OSError:
-            pass
-        self.p = resolve_palette(choice)
-        self._rebuild_ui()
+        if choice in THEME_CHOICES:
+            self._set_ui_setting("theme", choice)
 
     def _cycle_theme(self) -> None:
         current = self.ui_settings.get("theme", "light")
@@ -1062,7 +1106,8 @@ class TripWireApp:
         self.shell = tk.Frame(self.root, bg=p.bg)
         self.shell.pack(fill="both", expand=True)
 
-        sidebar = tk.Frame(self.shell, bg=p.sidebar_bg, width=self.px(228))
+        # Follows the text size (not the spacing), so labels and shortcut hints never overlap.
+        sidebar = tk.Frame(self.shell, bg=p.sidebar_bg, width=int(round(228 * self.scale * self._font_zoom)))
         sidebar.pack(side="left", fill="y")
         sidebar.pack_propagate(False)
 
@@ -1133,10 +1178,10 @@ class TripWireApp:
                               font=F(8, "bold"), cursor="hand2", anchor="w")
         theme_link.pack(side="left")
         theme_link.bind("<Button-1>", lambda _e: self._cycle_theme())
-        hub_link = tk.Label(links, text="Releases Hub", bg=p.sidebar_footer, fg=p.sidebar_accent, font=F(8, "bold"),
-                            cursor="hand2", anchor="e")
-        hub_link.pack(side="right")
-        hub_link.bind("<Button-1>", lambda _e: webbrowser.open(PAGES_URL))
+        about_link = tk.Label(links, text="About", bg=p.sidebar_footer, fg=p.sidebar_accent, font=F(8, "bold"),
+                              cursor="hand2", anchor="e")
+        about_link.pack(side="right")
+        about_link.bind("<Button-1>", lambda _e: self._open_about())
 
         main_col = tk.Frame(self.shell, bg=p.bg)
         main_col.pack(side="left", fill="both", expand=True)
@@ -1184,6 +1229,7 @@ class TripWireApp:
         self._build_evidence()
         self._build_protection()
         self._build_updates()
+        self._build_settings()
 
     def _bind_shortcuts(self) -> None:
         modifier = "Command" if sys.platform == "darwin" else "Control"
@@ -1192,6 +1238,7 @@ class TripWireApp:
         self.root.bind_all("<F5>", lambda _e: self._refresh_current_page())
         self.root.bind_all(f"<{modifier}-Key-r>", lambda _e: self._refresh_current_page())
         self.root.bind_all(f"<{modifier}-Key-s>", lambda _e: self._shortcut_save())
+        self.root.bind_all(f"<{modifier}-Key-f>", lambda _e: self._focus_search())
 
     def _refresh_current_page(self) -> None:
         page = self._current_page
@@ -1310,6 +1357,8 @@ class TripWireApp:
         self.coverage_var = tk.StringVar(value="")
         ttk.Label(agent_box, textvariable=self.coverage_var, style="Sub.TLabel", wraplength=self.px(820), justify="left").pack(anchor="w", pady=(self.px(8), 0))
 
+        self._build_activity_chart(tab)
+
         recent, recent_header = self._section(tab, "Recent activity", pady=(0, 0))
         ttk.Button(recent_header, text="View all evidence", style="Link.TButton",
                    command=lambda: self._show_page("evidence")).pack(side="right")
@@ -1323,6 +1372,80 @@ class TripWireApp:
         self.recent_tree.pack(fill="both", expand=True)
         self.recent_tree.bind("<Double-Button-1>", lambda _e: self._show_page("evidence"))
         self.recent_empty = self._empty_state(holder, "No activity yet. Start the agent, or send a test alert from Evidence to check logging.")
+
+    # Overview activity chart
+    def _build_activity_chart(self, tab: tk.Misc) -> None:
+        box, header = self._section(tab, "Last 14 days", "Click a day to see its events")
+        legend = tk.Frame(header, bg=self.p.surface)
+        legend.pack(side="right")
+        for color, text in ((self.p.bad, "Risky (wrong password, risk flags)"), (self.p.accent, "Other events")):
+            tk.Frame(legend, bg=color, width=self.px(10), height=self.px(10)).pack(side="left", padx=(self.px(10), self.px(4)))
+            tk.Label(legend, text=text, bg=self.p.surface, fg=self.p.text_muted, font=F(9)).pack(side="left")
+        self.chart_summary_var = tk.StringVar(value="")
+        ttk.Label(box, textvariable=self.chart_summary_var, style="Sub.TLabel").pack(anchor="w", pady=(0, self.px(6)))
+        self.activity_chart = tk.Canvas(box, height=self.px(132), bg=self.p.surface, highlightthickness=0, cursor="hand2")
+        self.activity_chart.pack(fill="x")
+        self.activity_chart.bind("<Configure>", lambda _event: self._draw_activity_chart())
+        self._chart_days: list[tuple[Any, int, int]] = []
+
+    def _draw_activity_chart(self) -> None:
+        canvas = getattr(self, "activity_chart", None)
+        if canvas is None or not canvas.winfo_exists():
+            return
+        p = self.p
+        days = daily_counts(self._last_records, 14)
+        self._chart_days = days
+        canvas.delete("all")
+        width = max(canvas.winfo_width(), self.px(300))
+        height = int(canvas.cget("height"))
+        risky_total = sum(day[1] for day in days)
+        total = sum(day[1] + day[2] for day in days)
+        if not self._records_loaded:
+            self.chart_summary_var.set("Loading...")
+        elif total:
+            self.chart_summary_var.set(
+                f"{total} event{'s' if total != 1 else ''} in the last 14 days, "
+                f"{risky_total} of them risky." if risky_total else
+                f"{total} event{'s' if total != 1 else ''} in the last 14 days, none risky.")
+        else:
+            self.chart_summary_var.set("No events in the last 14 days.")
+        label_band = self.px(18)
+        top_pad = self.px(16)
+        plot_bottom = height - label_band
+        plot_height = plot_bottom - top_pad
+        peak = max([day[1] + day[2] for day in days] + [1])
+        slot = width / len(days)
+        bar = max(self.px(6), min(self.px(30), slot * 0.56))
+        canvas.create_line(0, plot_bottom, width, plot_bottom, fill=p.border)
+        today = days[-1][0] if days else None
+        for index, (day, risky, other) in enumerate(days):
+            center = slot * index + slot / 2
+            left, right = center - bar / 2, center + bar / 2
+            tag = f"day{index}"
+            # Invisible hit area so the whole column is clickable.
+            canvas.create_rectangle(slot * index, 0, slot * (index + 1), height, fill=p.surface, outline="", tags=(tag,))
+            y = plot_bottom
+            for count, color in ((risky, p.bad), (other, p.accent)):
+                if count:
+                    size = max(self.px(3), plot_height * count / peak)
+                    canvas.create_rectangle(left, y - size, right, y, fill=color, outline="", tags=(tag,))
+                    y -= size
+            if risky + other:
+                canvas.create_text(center, y - self.px(2), text=str(risky + other), anchor="s", fill=p.text_muted,
+                                   font=F(8), tags=(tag,))
+            if index % 2 == (len(days) - 1) % 2 or slot > self.px(52):
+                label = "Today" if day == today else f"{day.strftime('%b')} {day.day}"
+                canvas.create_text(center, height - self.px(2), text=label, anchor="s",
+                                   fill=p.text if day == today else p.text_subtle,
+                                   font=F(8, "bold") if day == today else F(8), tags=(tag,))
+            canvas.tag_bind(tag, "<Button-1>", lambda _event, chosen=day: self._show_day_in_evidence(chosen))
+
+    def _show_day_in_evidence(self, day) -> None:
+        self.event_filter_var.set("All Events")
+        self.search_var.set("")
+        self.date_filter_var.set(day.isoformat())
+        self._render_events()
+        self._show_page("evidence")
 
     def _configure_row_tags(self, tree: ttk.Treeview) -> None:
         tree.tag_configure("bad", background=self.p.bad_bg, foreground=self.p.text)
@@ -1551,35 +1674,48 @@ class TripWireApp:
         self.event_count_var = tk.StringVar(value="Loading events...")
         tk.Label(top_row, textvariable=self.event_count_var, bg=self.p.bg, fg=self.p.text, font=F(11, "bold")).pack(side="left")
         ttk.Button(top_row, text="Open Vault", command=self._open_vault).pack(side="right")
+        ttk.Button(top_row, text="Export...", command=self._open_export_dialog).pack(side="right", padx=(0, self.px(8)))
         ttk.Button(top_row, text="Send Test Alert", style="Accent.TButton", command=self._send_test_alert).pack(side="right", padx=(0, self.px(8)))
 
         filters = ttk.Frame(tab, style="Page.TFrame")
         filters.pack(fill="x", pady=(0, self.px(10)))
+        # Buttons are packed first so they keep their size when space runs out.
+        ttk.Button(filters, text="Clear", width=7, command=self._clear_filters).pack(side="right")
+        self.search_var = tk.StringVar(value="")
+        self.search_entry = self._placeholder_entry(filters, self.search_var, "Search account, event, source or details",
+                                                    width=34)
+        self.search_entry.master.pack(side="left", fill="x", expand=True, padx=(0, self.px(12)))
+        self.search_entry.bind("<Escape>", lambda _event: self.search_var.set(""))
+        self._search_job: str | None = None
+        self.search_var.trace_add("write", lambda *_args: self._schedule_render_events())
         ttk.Label(filters, text="Show", style="Page.TLabel").pack(side="left")
         self.event_filter_var = tk.StringVar(value="All Events")
-        self._filter_map: dict[str, str] = {"All Events": "ALL"}
+        self._filter_map: dict[str, str] = {"All Events": "ALL", "Risky only": "RISKY"}
         for code in EVIDENCE_FILTER_CODES:
             self._filter_map[friendly_event_name(code)] = code
         self.event_filter = ttk.Combobox(filters, textvariable=self.event_filter_var, state="readonly", width=20,
                                          values=list(self._filter_map.keys()))
-        self.event_filter.pack(side="left", padx=(self.px(6), self.px(14)))
+        self.event_filter.pack(side="left", padx=(self.px(6), self.px(12)))
         self.event_filter.bind("<<ComboboxSelected>>", lambda _event: self._render_events())
-        # Buttons are packed first so they keep their size when space runs out.
-        ttk.Button(filters, text="Clear", width=7, command=self._clear_filters).pack(side="right")
-        ttk.Button(filters, text="Apply", width=7, command=self._render_events).pack(side="right", padx=(self.px(8), self.px(4)))
-        ttk.Label(filters, text="Date", style="Page.TLabel").pack(side="left")
+        ttk.Label(filters, text="Day", style="Page.TLabel").pack(side="left")
         self.date_filter_var = tk.StringVar(value="")
-        date_entry = ttk.Entry(filters, textvariable=self.date_filter_var, width=11)
-        date_entry.pack(side="left", padx=(self.px(6), self.px(6)))
-        date_entry.bind("<Return>", lambda _event: self._render_events())
-        ttk.Label(filters, text="YYYY-MM-DD", style="PageSub.TLabel").pack(side="left")
+        date_entry = self._placeholder_entry(filters, self.date_filter_var, "YYYY-MM-DD", width=12)
+        date_entry.master.pack(side="left", padx=(self.px(6), self.px(8)))
+        self.date_filter_var.trace_add("write", lambda *_args: self._schedule_render_events())
 
         table_card = tk.Frame(tab, bg=self.p.surface, highlightthickness=1, highlightbackground=self.p.border)
         table_card.pack(fill="both", expand=True)
         table_frame = ttk.Frame(table_card)
         table_frame.pack(fill="both", expand=True)
         columns = ("timestamp", "event_type", "username", "camera", "risk")
-        self.events_tree = ttk.Treeview(table_frame, columns=columns, show="headings", selectmode="browse", height=6)
+        self._thumbs_enabled = pillow_available()
+        tree_style = "Evidence.Treeview" if self._thumbs_enabled else "Treeview"
+        self.events_tree = ttk.Treeview(table_frame, columns=columns, selectmode="browse", height=6, style=tree_style,
+                                        show="tree headings" if self._thumbs_enabled else "headings")
+        if self._thumbs_enabled:
+            self.events_tree.heading("#0", text="Photo")
+            self.events_tree.column("#0", width=self.px(THUMB_SIZE[0] + 22), minwidth=self.px(THUMB_SIZE[0] + 22),
+                                    stretch=False, anchor="center")
         headings = {"timestamp": "Time (local)", "event_type": "What Happened", "username": "Account",
                     "camera": "Camera", "risk": "Risk Flags"}
         widths = {"timestamp": 150, "event_type": 200, "username": 110, "camera": 170, "risk": 190}
@@ -1592,14 +1728,15 @@ class TripWireApp:
         self.events_tree.pack(side="left", fill="both", expand=True)
         scroll.pack(side="right", fill="y")
         self.events_tree.bind("<<TreeviewSelect>>", self._on_select_event)
-        self.events_tree.bind("<Double-Button-1>", lambda _event: self._open_selected_capture())
+        self.events_tree.bind("<Double-Button-1>", self._on_event_double_click)
+        self.events_tree.bind("<Return>", lambda _event: self._open_selected_capture())
         self.events_empty = self._empty_state(table_frame, "")
         legend = ttk.Frame(tab, style="Page.TFrame")
         legend.pack(fill="x", pady=(self.px(6), 0))
         for tone, text in (("bad", "Risk flagged"), ("warn", "Wrong password")):
             tk.Label(legend, text="  ", bg=self.p.tone_bg(tone), highlightthickness=1, highlightbackground=self.p.border).pack(side="left")
             ttk.Label(legend, text=text, style="PageSub.TLabel").pack(side="left", padx=(self.px(4), self.px(14)))
-        ttk.Label(legend, text=f"{PHOTO_MARK} photo saved (double-click the row to open it)", style="PageSub.TLabel").pack(side="left")
+        ttk.Label(legend, text=f"{PHOTO_MARK} photo saved: double-click the row to view it", style="PageSub.TLabel").pack(side="left")
 
         details, details_header = self._section(tab, "Selected event", pady=(self.px(10), 0))
         self.show_raw_json_var = tk.BooleanVar(value=False)
@@ -1613,13 +1750,13 @@ class TripWireApp:
                                width=self.px(250), height=self.px(160))
         preview_box.pack(side="right", fill="y")
         preview_box.pack_propagate(False)
-        self.preview_label = tk.Label(preview_box, text="Select an event with a photo\nto preview it here.",
+        self.preview_label = tk.Label(preview_box, text="Select an event with a photo\nto preview it here.\nDouble-click to enlarge.",
                                       bg=self.p.surface_alt, fg=self.p.text_subtle, font=F(9), justify="center")
         self.preview_label.pack(fill="both", expand=True)
         self.preview_label.bind("<Double-Button-1>", lambda _event: self._open_selected_capture())
         detail_buttons = ttk.Frame(details)
         detail_buttons.pack(fill="x", pady=(self.px(8), 0))
-        ttk.Button(detail_buttons, text="Open selected photo", command=self._open_selected_capture).pack(side="left")
+        ttk.Button(detail_buttons, text="View photo", command=self._open_selected_capture).pack(side="left")
         ttk.Button(detail_buttons, text="Refresh", command=self._refresh_events).pack(side="left", padx=self.px(8))
         self._show_detail_placeholder()
 
@@ -1694,6 +1831,125 @@ class TripWireApp:
         self.update_details.pack(fill="both", expand=True)
         self._set_text(self.update_details, "Release notes and checksums appear here after TripWire checks GitHub for updates.",
                        muted=True, color=self.p.text_subtle)
+
+    # ------------------------------------------------------------------
+    # Settings page
+    # ------------------------------------------------------------------
+
+    def _segmented(self, parent: tk.Misc, key: str, options: list[tuple[str, str]]) -> ttk.Frame:
+        """A row of joined buttons for one appearance setting; picking one applies it."""
+        frame = ttk.Frame(parent)
+        var = tk.StringVar(value=self.ui_settings[key])
+        for value, label in options:
+            ttk.Radiobutton(frame, text=label, value=value, variable=var, style="Segment.Toolbutton",
+                            command=lambda v=var, k=key: self._on_segment(k, v)).pack(side="left")
+        return frame
+
+    def _on_segment(self, key: str, var: tk.StringVar) -> None:
+        if not self._set_ui_setting(key, var.get()):
+            var.set(self.ui_settings[key])
+
+    def _build_settings(self) -> None:
+        tab = self.settings_tab
+        look, _ = self._section(tab, "Appearance", "Changes apply straight away.")
+        look.columnconfigure(1, weight=1)
+
+        def row(index: int, label: str, make: Callable[[tk.Misc], tk.Misc], hint: str = "") -> None:
+            ttk.Label(look, text=label, style="Strong.TLabel").grid(row=index, column=0, sticky="nw",
+                                                                   pady=self.px(8), padx=(0, self.px(18)))
+            holder = ttk.Frame(look)
+            holder.grid(row=index, column=1, sticky="w", pady=self.px(6))
+            make(holder).pack(anchor="w")
+            if hint:
+                ttk.Label(holder, text=hint, style="Hint.TLabel").pack(anchor="w", pady=(self.px(4), 0))
+
+        row(0, "Theme", lambda parent: self._segmented(parent, "theme", [("light", "Light"), ("dark", "Dark"),
+                                                                         ("system", "System")]),
+            "System follows your computer's light or dark setting.")
+        row(1, "Accent colour", self._accent_swatches, "Used for buttons, links and the selected page.")
+        row(2, "Text size", lambda parent: self._segmented(parent, "text_size", [(k, v[0]) for k, v in TEXT_SIZES.items()]),
+            "Makes text and the whole layout bigger, like zooming in.")
+        row(3, "Layout", lambda parent: self._segmented(parent, "density", [(k, v[0]) for k, v in DENSITIES.items()]),
+            "Compact fits more on small laptop screens.")
+        self._build_settings_rest(tab)
+
+    def _accent_swatches(self, parent: tk.Misc) -> ttk.Frame:
+        p = self.p
+        swatches = ttk.Frame(parent)
+        size = self.px(26)
+        for key, preset in ACCENTS.items():
+            cell = ttk.Frame(swatches)
+            cell.pack(side="left", padx=(0, self.px(14)))
+            colour = preset["dark" if p.name == "dark" else "light"]["accent"]
+            chosen = key == self.ui_settings["accent"]
+            canvas = tk.Canvas(cell, width=size + 6, height=size + 6, bg=p.surface, highlightthickness=0, cursor="hand2")
+            if chosen:
+                canvas.create_oval(1, 1, size + 5, size + 5, outline=p.text, width=2)
+            canvas.create_oval(4, 4, size + 2, size + 2, fill=colour, outline=colour)
+            if chosen:
+                k = size / 26
+                canvas.create_line(3 + 8 * k, 3 + 14 * k, 3 + 12 * k, 3 + 18 * k, 3 + 19 * k, 3 + 9 * k,
+                                   fill="#ffffff", width=max(2, round(2 * k)), capstyle="round", joinstyle="round")
+            canvas.pack()
+            name = ttk.Label(cell, text=preset["label"], style="Strong.TLabel" if chosen else "Sub.TLabel", cursor="hand2")
+            name.pack()
+            for widget in (canvas, name):
+                widget.bind("<Button-1>", lambda _e, accent=key: self._set_ui_setting("accent", accent))
+        self.accent_swatches = swatches
+        return swatches
+
+    def _build_settings_rest(self, tab: tk.Misc) -> None:
+        alerts, _ = self._section(tab, "Desktop alerts")
+        self.desktop_alerts_var = tk.BooleanVar(value=self.config.alerts.desktop_notifications)
+        ttk.Checkbutton(alerts, text="Show a notification when TripWire sees something risky",
+                        variable=self.desktop_alerts_var, command=self._save_alert_setting).pack(anchor="w")
+        ttk.Label(alerts, text=("Wrong passwords, sign-ins right after a wrong password, and USB drives plugged in while "
+                                "the screen is locked. The background agent shows them, so they appear even when this "
+                                "window is closed."),
+                  style="Hint.TLabel", wraplength=self.px(760), justify="left").pack(anchor="w", pady=(self.px(4), self.px(10)))
+        alert_row = ttk.Frame(alerts)
+        alert_row.pack(anchor="w", fill="x")
+        ttk.Button(alert_row, text="Send a test notification", command=self._send_test_notification).pack(side="left")
+        self.alert_status_var = tk.StringVar(value="")
+        ttk.Label(alert_row, textvariable=self.alert_status_var, style="Sub.TLabel").pack(side="left", padx=self.px(10))
+
+        if tray_supported():
+            window_box, _ = self._section(tab, "Window")
+            self.close_to_tray_var = tk.BooleanVar(value=self.ui_settings["close_to_tray"])
+            ttk.Checkbutton(window_box, text="Keep TripWire in the notification area when I close the window",
+                            variable=self.close_to_tray_var,
+                            command=lambda: self._set_ui_setting("close_to_tray", bool(self.close_to_tray_var.get()))
+                            ).pack(anchor="w")
+            ttk.Label(window_box, text=("Click the shield icon next to the clock to open TripWire again. Right-click it "
+                                        "to start or stop the agent, or to quit."),
+                      style="Hint.TLabel", wraplength=self.px(760), justify="left").pack(anchor="w", pady=(self.px(4), 0))
+
+        help_box, _ = self._section(tab, "Help", pady=(0, 0))
+        help_row = ttk.Frame(help_box)
+        help_row.pack(anchor="w", fill="x", pady=(0, self.px(10)))
+        ttk.Button(help_row, text="Open the setup guide", style="Accent.TButton",
+                   command=self._open_setup_guide).pack(side="left")
+        ttk.Button(help_row, text="About TripWire OS", command=self._open_about).pack(side="left", padx=self.px(8))
+        mod = SHORTCUT_PREFIX
+        shortcuts = [
+            (f"{mod}1 to {mod}{len(NAV_PAGES)}", "Go to a page in the sidebar"),
+            ("F5", "Refresh the current page"),
+            (f"{mod}S", "Save Rules & Camera"),
+            (f"{mod}F", "Search Evidence"),
+        ]
+        grid = ttk.Frame(help_box)
+        grid.pack(anchor="w")
+        ttk.Label(grid, text="Keyboard shortcuts", style="Strong.TLabel").grid(row=0, column=0, columnspan=2, sticky="w",
+                                                                           pady=(0, self.px(4)))
+        for index, (keys, action) in enumerate(shortcuts, start=1):
+            ttk.Label(grid, text=keys, font=M(9)).grid(row=index, column=0, sticky="w", padx=(0, self.px(18)))
+            ttk.Label(grid, text=action, style="Sub.TLabel").grid(row=index, column=1, sticky="w")
+
+    def _save_alert_setting(self) -> None:
+        self.config.alerts.desktop_notifications = bool(self.desktop_alerts_var.get())
+        self._save_config()
+        running = self.agent_process is not None or self._agent_lock_held
+        self.alert_status_var.set("Saved. Restart the agent to apply." if running else "Saved.")
 
     @staticmethod
     def _is_windows_exe() -> bool:
@@ -2003,6 +2259,7 @@ class TripWireApp:
             messagebox.showerror("Invalid settings", str(exc), parent=self.root)
 
     def _update_overview(self) -> None:
+        self._draw_activity_chart()
         running = self._agent_running()
         warnings = self._agent_warnings() if running else {}
         if running and warnings:
@@ -2306,13 +2563,15 @@ class TripWireApp:
             return
         records = self._last_records
         event_filter = self._filter_map.get(self.event_filter_var.get(), "ALL")
-        date_filter = self.date_filter_var.get().strip()
-        if date_filter:
+        query = self.search_var.get().strip()
+        date_text = self.date_filter_var.get().strip()
+        date_problem = ""
+        day = None
+        if date_text:
             try:
-                datetime.strptime(date_filter, "%Y-%m-%d")
+                day = parse_day(date_text)
             except ValueError:
-                self.event_count_var.set("Date must be YYYY-MM-DD")
-                return
+                date_problem = "  (type the day as YYYY-MM-DD)"
         previous_selection = self.events_tree.selection()
         wanted = self._select_after_refresh or (previous_selection[0] if previous_selection else None)
         self.events_tree.delete(*self.events_tree.get_children())
@@ -2321,16 +2580,22 @@ class TripWireApp:
         for record in records:
             event_type = str(record.get("event_type", "UNKNOWN"))
             timestamp = str(record.get("timestamp", ""))
-            if event_filter != "ALL" and event_type != event_filter:
+            if event_filter == "RISKY":
+                if not is_risky(record):
+                    continue
+            elif event_filter != "ALL" and event_type != event_filter:
                 continue
-            if date_filter and not format_local_time(timestamp).startswith(date_filter):
+            if day and not in_date_range(record, day, day):
+                continue
+            if query and not record_matches(record, query, friendly_event_name):
                 continue
             event_id = str(record.get("event_id") or f"row-{shown}")
             if event_id in self._events_by_id:
                 continue
             self._events_by_id[event_id] = record
             tone = event_row_tone(record)
-            self.events_tree.insert("", "end", iid=event_id, tags=(tone,) if tone else (), values=(
+            image = self._thumb_cache.get(str(record.get("file_path") or ""), "")
+            self.events_tree.insert("", "end", iid=event_id, tags=(tone,) if tone else (), image=image, values=(
                 format_local_time(timestamp),
                 friendly_event_name(event_type),
                 record.get("username") or "-",
@@ -2346,16 +2611,18 @@ class TripWireApp:
             self._select_after_refresh = None
         elif previous_selection and not self.events_tree.selection():
             self._show_detail_placeholder()
-        filtered = event_filter != "ALL" or bool(date_filter)
+        filtered = event_filter != "ALL" or bool(day) or bool(query)
         if shown:
             self._show_events_empty(None)
-            self.event_count_var.set(f"{shown} event{'s' if shown != 1 else ''}" + (" match" if filtered else ""))
+            self.event_count_var.set(f"{shown} event{'s' if shown != 1 else ''}" + (" match" if filtered else "")
+                                     + date_problem)
+            self._queue_thumbnails()
         elif not self._records_loaded:
             self._show_events_empty(None)
             self.event_count_var.set("Loading events...")
         elif filtered:
-            self._show_events_empty("No events match these filters.\nClick Clear to show everything.")
-            self.event_count_var.set("0 events")
+            self._show_events_empty("No events match this search.\nClick Clear to show everything.")
+            self.event_count_var.set("0 events" + date_problem)
         else:
             self._show_events_empty(
                 "No events recorded yet.\n\nEvents appear here when the agent sees a login, an unlock or a drive change. "
@@ -2365,8 +2632,108 @@ class TripWireApp:
 
     def _clear_filters(self) -> None:
         self.event_filter_var.set("All Events")
+        self.search_var.set("")
         self.date_filter_var.set("")
         self._render_events()
+
+    def _schedule_render_events(self) -> None:
+        """Re-filter shortly after typing stops, so the list stays responsive."""
+        if getattr(self, "_search_job", None):
+            self.root.after_cancel(self._search_job)
+        self._search_job = self.root.after(180, self._run_scheduled_render)
+
+    def _run_scheduled_render(self) -> None:
+        self._search_job = None
+        self._render_events()
+
+    def _placeholder_entry(self, parent: tk.Misc, variable: tk.StringVar, placeholder: str, *, width: int) -> ttk.Entry:
+        """An entry showing grey hint text while it is empty. The entry's master is its holder frame."""
+        holder = ttk.Frame(parent, style="Page.TFrame")
+        entry = ttk.Entry(holder, textvariable=variable, width=width)
+        entry.pack(fill="x", expand=True)
+        hint = tk.Label(holder, text=placeholder, bg=self.p.input_bg, fg=self.p.text_subtle, font=F(9), cursor="xterm")
+        hint.bind("<Button-1>", lambda _event: entry.focus_set())
+
+        def update(*_args) -> None:
+            if variable.get():
+                hint.place_forget()
+            else:
+                hint.place(x=self.px(7), rely=0.5, anchor="w")
+
+        variable.trace_add("write", update)
+        update()
+        return entry
+
+    def _focus_search(self) -> None:
+        self._show_page("evidence")
+        if hasattr(self, "search_entry"):
+            self.search_entry.focus_set()
+            self.search_entry.select_range(0, "end")
+
+    # Thumbnails: resolved and shrunk on a worker thread, turned into Tk images here.
+    def _queue_thumbnails(self) -> None:
+        if not getattr(self, "_thumbs_enabled", False) or self._thumb_busy:
+            return
+        wanted = []
+        for record in self._events_by_id.values():
+            key = str(record.get("file_path") or "")
+            if key and key not in self._thumb_cache and key not in self._thumb_failed and key not in wanted:
+                wanted.append(key)
+        if not wanted:
+            return
+        self._thumb_busy = True
+        storage, size = self.storage, (self.px(THUMB_SIZE[0]), self.px(THUMB_SIZE[1]))
+        batch = wanted[:100]
+
+        def worker() -> None:
+            results: list[tuple[str, Any]] = []
+            for key in batch:
+                image = None
+                try:
+                    from PIL import Image  # type: ignore[import-not-found]
+
+                    path = storage.resolve_capture(key)
+                    if path:
+                        with Image.open(path) as source:
+                            source.thumbnail(size)
+                            image = source.convert("RGB")
+                except Exception:
+                    image = None
+                results.append((key, image))
+            try:
+                self.root.after(0, lambda: self._apply_thumbnails(results))
+            except (RuntimeError, tk.TclError):
+                pass
+
+        threading.Thread(target=worker, name="tripwire-thumbnails", daemon=True).start()
+
+    def _apply_thumbnails(self, results: list[tuple[str, Any]]) -> None:
+        self._thumb_busy = False
+        try:
+            if not self.root.winfo_exists() or not self.events_tree.winfo_exists():
+                return
+        except tk.TclError:
+            return
+        from PIL import ImageTk  # type: ignore[import-not-found]
+
+        for key, image in results:
+            if image is None:
+                self._thumb_failed.add(key)
+            else:
+                self._thumb_cache[key] = ImageTk.PhotoImage(image)
+        for iid, record in self._events_by_id.items():
+            photo = self._thumb_cache.get(str(record.get("file_path") or ""))
+            if photo is not None and self.events_tree.exists(iid):
+                self.events_tree.item(iid, image=photo)
+        self._queue_thumbnails()
+
+    def _on_event_double_click(self, event) -> str | None:
+        if self.events_tree.identify_region(event.x, event.y) == "heading":
+            return None
+        record = self._selected_record()
+        if record and record.get("file_path"):
+            self._open_selected_capture()
+        return "break"
 
     def _send_test_alert(self) -> None:
         event = TripWireEvent(
@@ -2414,7 +2781,7 @@ class TripWireApp:
             self._preview_image = ImageTk.PhotoImage(image)
             self.preview_label.configure(image=self._preview_image, text="")
         except ImportError:
-            self.preview_label.configure(text=f"Photo saved:\n{path.name}\nClick 'Open selected photo' to view.", image="")
+            self.preview_label.configure(text=f"Photo saved:\n{path.name}\nClick View photo to open it.", image="")
             self._preview_image = None
         except Exception as exc:
             self.preview_label.configure(text=f"Could not preview photo:\n{exc}", image="")
@@ -2430,7 +2797,178 @@ class TripWireApp:
         if not path:
             messagebox.showinfo("No photo", "The selected event does not have a photo file available right now.", parent=self.root)
             return
-        self._open_path(path)
+        if not pillow_available():
+            self._open_path(path)
+            return
+        items: list[dict[str, Any]] = []
+        index = 0
+        for iid in self.events_tree.get_children():
+            row = self._events_by_id.get(iid)
+            if row and row.get("file_path"):
+                if row is record:
+                    index = len(items)
+                items.append(row)
+        if record not in items:
+            items, index = [record], 0
+        if self._viewer is not None and self._viewer.winfo_exists():
+            self._viewer.destroy()
+        self._viewer = PhotoViewer(self, items, index, self._describe_photo,
+                                   lambda row: self.storage.resolve_capture(row.get("file_path")))
+
+    @staticmethod
+    def _describe_photo(record: dict[str, Any]) -> str:
+        account = record.get("username")
+        text = f"{friendly_event_name(str(record.get('event_type', '')))}  ·  {format_local_time(record.get('timestamp'))}"
+        return text + (f"  ·  {account}" if account else "")
+
+    # Export
+    EXPORT_HEADERS = ("Time (local)", "What happened", "Account", "Source", "Camera", "Risk flags", "Photo file",
+                      "Event ID")
+
+    def _export_row(self, record: dict[str, Any]) -> list[str]:
+        flags = record.get("risk_flags")
+        return [
+            format_local_time(record.get("timestamp")),
+            friendly_event_name(str(record.get("event_type", ""))),
+            str(record.get("username") or ""),
+            str(record.get("source") or ""),
+            friendly_camera_status(record.get("camera_status")),
+            friendly_risk_flags(flags) if flags else "",
+            str(record.get("file_path") or ""),
+            str(record.get("event_id") or ""),
+        ]
+
+    def _center_dialog(self, win: tk.Toplevel) -> None:
+        """Place a dialog over the middle of the main window."""
+        win.update_idletasks()
+        width = win.winfo_width() if win.winfo_width() > 1 else win.winfo_reqwidth()
+        height = win.winfo_height() if win.winfo_height() > 1 else win.winfo_reqheight()
+        x = self.root.winfo_rootx() + (self.root.winfo_width() - width) // 2
+        y = self.root.winfo_rooty() + (self.root.winfo_height() - height) // 3
+        win.geometry(f"+{max(0, x)}+{max(0, y)}")
+
+    def _open_export_dialog(self) -> None:
+        if self._export_dialog is not None and self._export_dialog.winfo_exists():
+            self._export_dialog.lift()
+            return
+        today = datetime.now().astimezone().date()
+        dialog = tk.Toplevel(self.root)
+        self._export_dialog = dialog
+        dialog.title("Export evidence")
+        dialog.configure(bg=self.p.bg)
+        dialog.transient(self.root)
+        dialog.resizable(False, False)
+        body = tk.Frame(dialog, bg=self.p.bg)
+        body.pack(fill="both", expand=True, padx=self.px(20), pady=self.px(16))
+        tk.Label(body, text="Export evidence", bg=self.p.bg, fg=self.p.text, font=F(13, "bold")).pack(anchor="w")
+        tk.Label(body, text="Save the events from a date range as a spreadsheet (CSV) or a printable report (PDF).",
+                 bg=self.p.bg, fg=self.p.text_muted, font=F(9), wraplength=self.px(420), justify="left"
+                 ).pack(anchor="w", pady=(self.px(2), self.px(12)))
+
+        start_var = tk.StringVar(value=(today - timedelta(days=29)).isoformat())
+        end_var = tk.StringVar(value=today.isoformat())
+        dates = tk.Frame(body, bg=self.p.bg)
+        dates.pack(fill="x")
+        for column, (label, variable) in enumerate((("From", start_var), ("To", end_var))):
+            tk.Label(dates, text=label, bg=self.p.bg, fg=self.p.text, font=F(9, "bold")).grid(
+                row=0, column=column * 2, sticky="w", padx=(0 if column == 0 else self.px(14), self.px(6)))
+            ttk.Entry(dates, textvariable=variable, width=12).grid(row=0, column=column * 2 + 1, sticky="w")
+        tk.Label(dates, text="YYYY-MM-DD", bg=self.p.bg, fg=self.p.text_subtle, font=F(9)).grid(
+            row=0, column=4, sticky="w", padx=(self.px(10), 0))
+
+        quick = tk.Frame(body, bg=self.p.bg)
+        quick.pack(fill="x", pady=(self.px(8), self.px(12)))
+        tk.Label(quick, text="Quick pick:", bg=self.p.bg, fg=self.p.text_muted, font=F(9)).pack(side="left")
+
+        def pick(days: int | None) -> None:
+            start_var.set("" if days is None else (today - timedelta(days=days - 1)).isoformat())
+            end_var.set("" if days is None else today.isoformat())
+
+        for text, days in (("Today", 1), ("Last 7 days", 7), ("Last 30 days", 30), ("Everything", None)):
+            ttk.Button(quick, text=text, command=lambda d=days: pick(d)).pack(side="left", padx=(self.px(6), 0))
+
+        format_var = tk.StringVar(value="csv")
+        formats = tk.Frame(body, bg=self.p.bg)
+        formats.pack(fill="x")
+        tk.Label(formats, text="Format", bg=self.p.bg, fg=self.p.text, font=F(9, "bold")).pack(side="left")
+        ttk.Radiobutton(formats, text="CSV spreadsheet", value="csv", variable=format_var, style="Page.TRadiobutton").pack(side="left", padx=(self.px(10), 0))
+        ttk.Radiobutton(formats, text="PDF report", value="pdf", variable=format_var, style="Page.TRadiobutton").pack(side="left", padx=(self.px(14), 0))
+
+        status_var = tk.StringVar(value="Leave both dates empty to export everything.")
+        tk.Label(body, textvariable=status_var, bg=self.p.bg, fg=self.p.text_muted, font=F(9), wraplength=self.px(420),
+                 justify="left").pack(anchor="w", pady=(self.px(12), 0))
+        buttons = tk.Frame(body, bg=self.p.bg)
+        buttons.pack(fill="x", pady=(self.px(14), 0))
+        ttk.Button(buttons, text="Cancel", command=dialog.destroy).pack(side="right")
+        export_button = ttk.Button(buttons, text="Export...", style="Accent.TButton")
+        export_button.pack(side="right", padx=(0, self.px(8)))
+
+        def run() -> None:
+            try:
+                start, end = parse_day(start_var.get()), parse_day(end_var.get())
+            except ValueError:
+                status_var.set("Type each date as YYYY-MM-DD, for example 2026-12-01.")
+                return
+            if start and end and start > end:
+                status_var.set("The From date must be on or before the To date.")
+                return
+            extension = format_var.get()
+            stamp = today.strftime("%Y%m%d")
+            target = filedialog.asksaveasfilename(
+                parent=dialog, title="Save evidence export", defaultextension=f".{extension}",
+                initialfile=f"tripwire-evidence-{stamp}.{extension}",
+                filetypes=[("CSV spreadsheet", "*.csv")] if extension == "csv" else [("PDF document", "*.pdf")])
+            if not target:
+                return
+            export_button.state(["disabled"])
+            status_var.set("Exporting...")
+            self._run_export(Path(target), extension, start, end, dialog, status_var, export_button)
+
+        export_button.configure(command=run)
+        dialog.bind("<Escape>", lambda _event: dialog.destroy())
+        self._center_dialog(dialog)
+        dialog.grab_set()
+
+    def _run_export(self, target: Path, kind: str, start, end, dialog: tk.Toplevel, status_var: tk.StringVar,
+                    button: ttk.Button) -> None:
+        storage = self.storage
+
+        def worker() -> None:
+            try:
+                records = [record for record in storage.recent_records(limit=100000)
+                           if in_date_range(record, start, end)]
+                records.sort(key=lambda record: str(record.get("timestamp", "")))
+                rows = [self._export_row(record) for record in records]
+                if kind == "pdf":
+                    span = f"{start or 'first event'} to {end or 'latest event'}"
+                    subtitle = (f"{len(rows)} event{'s' if len(rows) != 1 else ''}, {span}. Generated "
+                                f"{datetime.now().astimezone().strftime('%Y-%m-%d %H:%M')} by TripWire OS {__version__}.")
+                    write_pdf(target, "TripWire OS evidence report", subtitle, self.EXPORT_HEADERS, rows)
+                else:
+                    write_csv(target, self.EXPORT_HEADERS, rows)
+                outcome: tuple[str, Any] = ("ok", len(rows))
+            except Exception as exc:
+                outcome = ("error", exc)
+            try:
+                self.root.after(0, lambda: self._on_export_done(outcome, target, dialog, status_var, button))
+            except (RuntimeError, tk.TclError):
+                pass
+
+        threading.Thread(target=worker, name="tripwire-export", daemon=True).start()
+
+    def _on_export_done(self, outcome: tuple[str, Any], target: Path, dialog: tk.Toplevel, status_var: tk.StringVar,
+                        button: ttk.Button) -> None:
+        kind, value = outcome
+        if not dialog.winfo_exists():
+            return
+        button.state(["!disabled"])
+        if kind == "error":
+            status_var.set(f"Export failed: {value}")
+            return
+        dialog.destroy()
+        count = f"{value} event{'s' if value != 1 else ''}"
+        if messagebox.askyesno("Export saved", f"Saved {count} to:\n{target}\n\nOpen the file now?", parent=self.root):
+            self._open_path(target)
 
     def _open_vault(self) -> None:
         status = self.storage.status()
@@ -2774,7 +3312,223 @@ class TripWireApp:
         )
         messagebox.showinfo("Manual BIOS / UEFI checklist", checklist, parent=self.root)
 
+    # ------------------------------------------------------------------
+    # Setup guide
+    # ------------------------------------------------------------------
+
+    def _needs_setup_guide(self) -> bool:
+        """First run of an unconfigured install (no vault chosen, guide never finished)."""
+        return not self.ui_settings.get("setup_done") and not self.config.storage.mount_path
+
+    def _open_setup_guide(self) -> None:
+        existing = getattr(self, "_guide", None)
+        if existing is not None:
+            try:
+                existing.win.lift()
+                return
+            except tk.TclError:
+                pass
+        from .guide import SetupGuide
+
+        def closed() -> None:
+            self._guide = None
+            self._update_overview()
+
+        self._guide = SetupGuide(self, on_close=closed)
+
+    # ------------------------------------------------------------------
+    # About dialog
+    # ------------------------------------------------------------------
+
+    def _diagnostics_text(self) -> str:
+        cfg = self.config
+        status = self._last_status
+        heartbeat = self._agent_heartbeat or {}
+        install = "Standalone app (.exe)" if is_frozen_executable() else "Python package"
+        sections = [
+            ("TripWire OS", [
+                ("Version", __version__),
+                ("Install type", install),
+                ("Program", Path(sys.executable).resolve()),
+            ]),
+            ("System", [
+                ("Operating system", platform.platform()),
+                ("Python", platform.python_version()),
+                ("Tk", self.root.tk.call("info", "patchlevel")),
+                ("Display scale", f"{self.scale:.2f}"),
+            ]),
+            ("Appearance", [
+                ("Theme", self.ui_settings["theme"]),
+                ("Accent", self.ui_settings["accent"]),
+                ("Text size", self.ui_settings["text_size"]),
+                ("Layout", self.ui_settings["density"]),
+                ("Close to notification area", self.ui_settings["close_to_tray"]),
+            ]),
+            ("Agent", [
+                ("Running", self._agent_running()),
+                ("Started by this window", self.agent_process is not None and self.agent_process.poll() is None),
+                ("Monitor warnings", ", ".join(sorted(self._agent_warnings())) or "none"),
+                ("Last poll", heartbeat.get("last_poll_at")),
+                ("Desktop alerts", cfg.alerts.desktop_notifications),
+            ]),
+            ("Detection", [
+                ("Poll interval (s)", cfg.agent.poll_interval_seconds),
+                ("Quiet hours", f"{cfg.agent.off_hours_start} to {cfg.agent.off_hours_end}"),
+                ("Webcam capture", cfg.camera.enabled),
+                ("Capture on", ", ".join(cfg.camera.capture_on)),
+                ("Monitors on", ", ".join(k for k in MonitorSettings.__dataclass_fields__ if getattr(cfg.monitors, k))),
+            ]),
+            ("Storage", [
+                ("Vault ready", status.available),
+                ("Vault folder", cfg.storage.mount_path),
+                ("Vault status", status.reason),
+                ("Events loaded", len(self._last_records)),
+            ]),
+            ("Folders", [
+                ("Settings file", self.config_path or default_config_path()),
+                ("State and logs", self.state_dir),
+            ]),
+        ]
+        return build_diagnostics(sections)
+
+    def _open_about(self) -> None:
+        p = self.p
+        win = tk.Toplevel(self.root)
+        win.title("About TripWire OS")
+        win.configure(bg=p.surface)
+        win.resizable(False, False)
+        win.transient(self.root)
+        set_window_icon(win)
+        body = tk.Frame(win, bg=p.surface, padx=self.px(24), pady=self.px(20))
+        body.pack(fill="both", expand=True)
+        head = tk.Frame(body, bg=p.surface)
+        head.pack(fill="x")
+        logo = _asset_path("tripwire-256.png")
+        if logo is not None:
+            try:
+                image = tk.PhotoImage(file=str(logo))
+                factor = max(1, image.width() // self.px(56))
+                image = image.subsample(factor, factor)
+                tk.Label(head, image=image, bg=p.surface).pack(side="left", padx=(0, self.px(14)))
+                win._logo = image  # type: ignore[attr-defined]
+            except tk.TclError:
+                pass
+        names = tk.Frame(head, bg=p.surface)
+        names.pack(side="left", fill="x")
+        tk.Label(names, text="TripWire OS", bg=p.surface, fg=p.text, font=F(16, "bold")).pack(anchor="w")
+        tk.Label(names, text=f"Version {__version__}  \u00b7  MIT License", bg=p.surface, fg=p.text_muted,
+                 font=F(10)).pack(anchor="w")
+        tk.Label(body, text=("Laptop intrusion detection: logs wrong passwords, unlocks and USB drives, can take a "
+                             "webcam photo, and keeps the evidence on a USB vault."),
+                 bg=p.surface, fg=p.text_muted, font=F(9), wraplength=self.px(440), justify="left").pack(
+                     anchor="w", pady=(self.px(12), self.px(12)))
+        info = tk.Frame(body, bg=p.surface)
+        info.pack(fill="x")
+        rows = [
+            ("Settings file", str(self.config_path or default_config_path())),
+            ("Logs and state", str(self.state_dir)),
+            ("Program", str(Path(sys.executable).resolve())),
+        ]
+        for index, (label, value) in enumerate(rows):
+            tk.Label(info, text=label, bg=p.surface, fg=p.text_subtle, font=F(9, "bold")).grid(
+                row=index, column=0, sticky="nw", padx=(0, self.px(12)), pady=self.px(2))
+            tk.Label(info, text=value, bg=p.surface, fg=p.text, font=M(8), wraplength=self.px(330),
+                     justify="left").grid(row=index, column=1, sticky="w", pady=self.px(2))
+        status_var = tk.StringVar(value="")
+        buttons = tk.Frame(body, bg=p.surface)
+        buttons.pack(fill="x", pady=(self.px(16), 0))
+
+        def copy_diagnostics() -> None:
+            self.root.clipboard_clear()
+            self.root.clipboard_append(self._diagnostics_text())
+            status_var.set("Copied. Paste it into your bug report; your user name is replaced with ~.")
+
+        ttk.Button(buttons, text="Copy diagnostics", style="Accent.TButton", command=copy_diagnostics).pack(side="left")
+        ttk.Button(buttons, text="Open logs folder", command=lambda: self._open_path(self.state_dir)).pack(
+            side="left", padx=self.px(8))
+        ttk.Button(buttons, text="Releases Hub", command=lambda: webbrowser.open(PAGES_URL)).pack(side="left")
+        ttk.Button(buttons, text="Close", command=win.destroy).pack(side="right")
+        tk.Label(body, textvariable=status_var, bg=p.surface, fg=p.ok, font=F(9), wraplength=self.px(440),
+                 justify="left").pack(anchor="w", pady=(self.px(8), 0))
+        win.bind("<Escape>", lambda _e: win.destroy())
+        self._center_dialog(win)
+        win.focus_set()
+        self._about_window = win
+
+    # ------------------------------------------------------------------
+    # Notification area (Windows) and desktop alerts
+    # ------------------------------------------------------------------
+
     def _on_close(self) -> None:
+        """The window's close button: hide to the notification area when chosen, else quit."""
+        if self.ui_settings.get("close_to_tray") and tray_supported() and self._hide_to_tray():
+            return
+        self._quit()
+
+    def _tray_menu(self) -> list:
+        running = self._agent_running()
+        return [
+            ("Open TripWire OS", lambda: self.root.after(0, self._restore_from_tray), True),
+            ("Start agent", lambda: self.root.after(0, self._start_agent), not running),
+            ("Stop agent", lambda: self.root.after(0, self._stop_agent), running),
+            None,
+            ("Quit TripWire OS", lambda: self.root.after(0, self._quit_from_tray), True),
+        ]
+
+    def _hide_to_tray(self) -> bool:
+        if self._tray is None or not self._tray.running:
+            self._tray = TrayIcon("TripWire OS", asset_path("tripwire.ico"),
+                                  on_activate=lambda: self.root.after(0, self._restore_from_tray),
+                                  menu=self._tray_menu)
+            if not self._tray.start():
+                self._tray.stop()
+                self._tray = None
+                return False
+        self.root.withdraw()
+        if not self._tray_hint_shown:
+            self._tray_hint_shown = True
+            self._tray.notify("TripWire OS is still running",
+                              "Click the shield icon to open it again, or right-click it to quit.")
+        return True
+
+    def _restore_from_tray(self) -> None:
+        if self._tray is not None:
+            self._tray.stop()
+            self._tray = None
+        self.root.deiconify()
+        self.root.lift()
+        self.root.focus_force()
+
+    def _quit_from_tray(self) -> None:
+        self.root.deiconify()
+        self._quit()
+
+    def _send_test_notification(self) -> None:
+        self.alert_status_var.set("Sending...")
+
+        def worker() -> None:
+            if self._tray is not None and self._tray.running:
+                shown = self._tray.notify("TripWire OS test", "Desktop alerts are working.")
+            else:
+                shown = send_desktop_notification("TripWire OS test", "Desktop alerts are working.", linger_seconds=8)
+            self.root.after(0, lambda: self._on_test_notification(shown))
+
+        threading.Thread(target=worker, daemon=True).start()
+
+    def _on_test_notification(self, shown: bool) -> None:
+        if not hasattr(self, "alert_status_var"):
+            return
+        if shown:
+            self.alert_status_var.set("Sent. If nothing appeared, check that notifications are on for this app.")
+        elif sys.platform.startswith("linux"):
+            self.alert_status_var.set("Could not send it. Install notify-send (libnotify) to get desktop alerts.")
+        else:
+            self.alert_status_var.set("Could not send it. Check your notification settings.")
+
+    def _quit(self) -> None:
+        if self._tray is not None:
+            self._tray.stop()
+            self._tray = None
         if self.agent_process is not None and self.agent_process.poll() is None:
             if messagebox.askyesno("Agent still running", "Stop the background agent started by this window before closing?", parent=self.root):
                 try:

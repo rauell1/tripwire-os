@@ -184,7 +184,12 @@ def _run_agent(args: argparse.Namespace, config: AppConfig) -> int:
             lock = candidate
         storage = VaultStorage(config.storage, state_dir=state_dir)
         monitors = create_monitors(config, state_dir=state_dir)
-        engine = TripWireEngine(config, monitors, storage, dry_run=args.dry_run, logger=logger)
+        notifier = None
+        if config.alerts.desktop_notifications and not args.dry_run:
+            from .core.notify import DesktopNotifier
+
+            notifier = DesktopNotifier()
+        engine = TripWireEngine(config, monitors, storage, dry_run=args.dry_run, logger=logger, notifier=notifier)
         if args.once:
             try:
                 events, errors = engine.poll_once()
