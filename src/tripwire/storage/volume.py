@@ -34,6 +34,9 @@ class VolumeStatus:
         return self.free_bytes / (1024 * 1024) if self.free_bytes is not None else None
 
 
+_NO_LABEL_PLACEHOLDERS = {"(no label)", "no label"}
+
+
 def _run(command: list[str], timeout: float = 4.0) -> subprocess.CompletedProcess[str] | None:
     try:
         return subprocess.run(
@@ -134,6 +137,11 @@ def inspect_volume(settings: StorageSettings) -> VolumeStatus:
     actual_label: str | None = None
     actual_uuid: str | None = None
     verified = False
+    # Versions up to 1.2.0 could save the picker's "(no label)" placeholder as
+    # the expected label; treat it as "no label requirement" so those drives work.
+    expected_label = settings.expected_label
+    if expected_label and expected_label.strip() in _NO_LABEL_PLACEHOLDERS:
+        expected_label = None
     reason = ""
 
     if os.name == "nt":
@@ -154,10 +162,10 @@ def inspect_volume(settings: StorageSettings) -> VolumeStatus:
             return VolumeStatus(False, drive_root, None, actual_label, actual_uuid, reason="Network drives are not accepted as an external evidence vault.")
         if drive_type not in (2, 3):
             return VolumeStatus(False, drive_root, None, actual_label, actual_uuid, reason="Select a local removable or fixed disk volume, not a CD-ROM, RAM disk, or unknown drive type.")
-        label_matches = bool(settings.expected_label and actual_label and settings.expected_label.casefold() == actual_label.casefold())
+        label_matches = bool(expected_label and actual_label and expected_label.casefold() == actual_label.casefold())
         uuid_matches = bool(settings.expected_uuid and actual_uuid and settings.expected_uuid.replace("-", "").casefold() == actual_uuid.casefold())
-        has_identity = bool(settings.expected_label or settings.expected_uuid)
-        identity_matches = has_identity and (not settings.expected_label or label_matches) and (not settings.expected_uuid or uuid_matches)
+        has_identity = bool(expected_label or settings.expected_uuid)
+        identity_matches = has_identity and (not expected_label or label_matches) and (not settings.expected_uuid or uuid_matches)
         verified = identity_matches or settings.allow_unverified_mount
         if not verified:
             reason = "Drive identity is not verified. Save its matching volume label/serial, or explicitly allow an unverified mount."
@@ -169,10 +177,10 @@ def inspect_volume(settings: StorageSettings) -> VolumeStatus:
         info = _findmnt(mount)
         actual_label = info.get("LABEL") or None
         actual_uuid = info.get("UUID") or None
-        label_matches = bool(settings.expected_label and actual_label and settings.expected_label.casefold() == actual_label.casefold())
+        label_matches = bool(expected_label and actual_label and expected_label.casefold() == actual_label.casefold())
         uuid_matches = bool(settings.expected_uuid and actual_uuid and settings.expected_uuid.casefold() == actual_uuid.casefold())
-        has_identity = bool(settings.expected_label or settings.expected_uuid)
-        identity_matches = has_identity and (not settings.expected_label or label_matches) and (not settings.expected_uuid or uuid_matches)
+        has_identity = bool(expected_label or settings.expected_uuid)
+        identity_matches = has_identity and (not expected_label or label_matches) and (not settings.expected_uuid or uuid_matches)
         verified = identity_matches or settings.allow_unverified_mount
         if not verified:
             reason = "Volume identity is not verified. Set its matching label/UUID, or explicitly allow this mount."
@@ -184,10 +192,10 @@ def inspect_volume(settings: StorageSettings) -> VolumeStatus:
         info = _mac_volume_info(mount)
         actual_label = str(info.get("VolumeName") or mount.name or "") or None
         actual_uuid = str(info.get("VolumeUUID") or "") or None
-        label_matches = bool(settings.expected_label and actual_label and settings.expected_label.casefold() == actual_label.casefold())
+        label_matches = bool(expected_label and actual_label and expected_label.casefold() == actual_label.casefold())
         uuid_matches = bool(settings.expected_uuid and actual_uuid and settings.expected_uuid.casefold() == actual_uuid.casefold())
-        has_identity = bool(settings.expected_label or settings.expected_uuid)
-        identity_matches = has_identity and (not settings.expected_label or label_matches) and (not settings.expected_uuid or uuid_matches)
+        has_identity = bool(expected_label or settings.expected_uuid)
+        identity_matches = has_identity and (not expected_label or label_matches) and (not settings.expected_uuid or uuid_matches)
         on_volumes = mount.parent == Path("/Volumes")
         verified = on_volumes and (identity_matches or settings.allow_unverified_mount)
         if not verified:
@@ -212,6 +220,11 @@ def inspect_volume(settings: StorageSettings) -> VolumeStatus:
     return VolumeStatus(True, str(mount), str(vault_path), actual_label, actual_uuid, free, "External volume verified and has sufficient free space.")
 
 
+def _removable_first(found: list[dict[str, str]]) -> list[dict[str, str]]:
+    """Order removable drives before fixed/internal ones (stable otherwise)."""
+    return sorted(found, key=lambda item: 0 if item.get("kind") == "removable" else 1)
+
+
 def candidate_mounts() -> list[dict[str, str]]:
     """Enumerate mounted roots for a storage-picker UI without guessing identity."""
     found: list[dict[str, str]] = []
@@ -219,14 +232,20 @@ def candidate_mounts() -> list[dict[str, str]]:
         import ctypes
 
         mask = ctypes.windll.kernel32.GetLogicalDrives()
+        system_drive = ntpath.normcase(os.environ.get("SystemDrive", "C:").rstrip("\\/"))
         for index in range(26):
             if not (mask & (1 << index)):
                 continue
             root = f"{chr(65 + index)}:\\"
+            if ntpath.normcase(root.rstrip("\\/")) == system_drive:
+                continue  # never offer the Windows system drive as the "external" vault
             label, serial, drive_type = _windows_volume_info(root)
             if drive_type in (2, 3):
-                found.append({"mount_path": root, "label": label or "(no label)", "uuid": serial or "", "kind": "removable" if drive_type == 2 else "fixed"})
-        return found
+                # Keep an empty label empty: saving a display placeholder such as
+                # "(no label)" as the expected label would make the identity check
+                # fail for every unlabeled drive.
+                found.append({"mount_path": root, "label": label or "", "uuid": serial or "", "kind": "removable" if drive_type == 2 else "fixed"})
+        return _removable_first(found)
 
     if sys.platform.startswith("linux"):
         result = _run(["findmnt", "--real", "--noheadings", "--pairs", "--output", "TARGET,SOURCE,LABEL,UUID"])
@@ -244,7 +263,7 @@ def candidate_mounts() -> list[dict[str, str]]:
                     source = data.get("SOURCE", "mounted volume")
                     kind = "removable" if _linux_device_removable(source) else source
                     found.append({"mount_path": target, "label": data.get("LABEL", ""), "uuid": data.get("UUID", ""), "kind": kind})
-        return found
+        return _removable_first(found)
 
     if sys.platform == "darwin":
         base = Path("/Volumes")

@@ -4,34 +4,55 @@ from __future__ import annotations
 
 import json
 import os
-import shutil
-import subprocess
 import xml.etree.ElementTree as ET
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any
 
-from ..core.process import hidden_subprocess_kwargs
 from ..models import TripWireEvent
 from .base import BaseMonitor, utc_now
+from .powershell import PowerShellSession, shared_session
 
 
-_QUERY = r'''
-$ErrorActionPreference = 'Stop'
-[Console]::OutputEncoding = [System.Text.UTF8Encoding]::new($false)
-$start = ([datetime]::Parse($env:TW_START_TIME)).ToLocalTime()
+# Interactive logon types only (2 console, 7 unlock, 10 remote, 11 cached, 12
+# cached remote). Filtering in the query keeps frequent service/network 4624
+# records from filling the batch and pushing real failures out of it.
+_INTERACTIVE_TYPES = ("2", "7", "10", "11", "12")
+_LOGON_TYPE_XPATH = " or ".join(f"Data[@Name='LogonType']='{item}'" for item in _INTERACTIVE_TYPES)
+MAX_EVENTS_PER_POLL = 500
+
+# Runs inside the persistent PowerShell session; $arg is the UTC start time.
+# -Oldest plus the cursor means a backlog larger than one batch is drained
+# over the following polls instead of silently skipping the older records.
+SECURITY_QUERY = r'''
+$start = [datetime]::Parse($arg, [Globalization.CultureInfo]::InvariantCulture, [Globalization.DateTimeStyles]::AdjustToUniversal -bor [Globalization.DateTimeStyles]::AssumeUniversal)
+$stamp = $start.ToString('yyyy-MM-ddTHH:mm:ss.fffZ', [Globalization.CultureInfo]::InvariantCulture)
+$xpath = "*[System[(EventID=4624 or EventID=4625 or EventID=4800 or EventID=4801) and TimeCreated[@SystemTime>='$stamp']] and (System[EventID=4625 or EventID=4800 or EventID=4801] or EventData[__LOGON_TYPES__])]"
+$events = @()
 try {
-  $events = @(Get-WinEvent -FilterHashtable @{ LogName = 'Security'; Id = @(4625,4624,4800,4801); StartTime = $start } -MaxEvents 1000 -ErrorAction Stop)
+  $events = @(Get-WinEvent -LogName Security -FilterXPath $xpath -Oldest -MaxEvents __MAX__ -ErrorAction Stop)
 } catch {
   if ($_.FullyQualifiedErrorId -like '*NoMatchingEventsFound*') { $events = @() }
-  else { [Console]::Error.WriteLine($_.Exception.Message); exit 3 }
+  elseif ($_.FullyQualifiedErrorId -like '*UnauthorizedAccess*' -or $_.Exception -is [UnauthorizedAccessException]) { throw }
+  else {
+    try {
+      $events = @(Get-WinEvent -FilterHashtable @{ LogName = 'Security'; Id = @(4625,4624,4800,4801); StartTime = $start.ToLocalTime() } -Oldest -MaxEvents __MAX__ -ErrorAction Stop)
+    } catch {
+      if ($_.FullyQualifiedErrorId -like '*NoMatchingEventsFound*') { $events = @() } else { throw }
+    }
+  }
 }
 $rows = @()
 foreach ($event in $events) {
   $rows += [pscustomobject]@{ EventId = $event.Id; RecordId = $event.RecordId; TimeCreated = $event.TimeCreated.ToUniversalTime().ToString('o'); Xml = $event.ToXml() }
 }
 ConvertTo-Json -InputObject @($rows) -Depth 4 -Compress
-'''
+'''.replace("__LOGON_TYPES__", _LOGON_TYPE_XPATH).replace("__MAX__", str(MAX_EVENTS_PER_POLL))
+
+# How far back a restarted agent catches up. Batches are drained oldest-first.
+MAX_CATCH_UP = timedelta(days=7)
+# 4624 (logon type 7) and 4801 both describe one unlock; keep the first.
+UNLOCK_DEDUPE_WINDOW = timedelta(seconds=15)
 
 
 class WindowsSecurityMonitor(BaseMonitor):
@@ -43,11 +64,14 @@ class WindowsSecurityMonitor(BaseMonitor):
 
     name = "windows-security"
 
-    def __init__(self, state_dir: str | Path, lookback_seconds: int = 60) -> None:
+    def __init__(self, state_dir: str | Path, lookback_seconds: int = 60, session: PowerShellSession | None = None) -> None:
         self.cursor_path = Path(state_dir) / "windows-security-cursor.json"
         self.lookback_seconds = lookback_seconds
         self._cursor_time: datetime | None = None
         self._cursor_record_id = -1
+        self._recent_unlocks: dict[str, datetime] = {}
+        self._session = session or shared_session()
+        self._session.register("security", SECURITY_QUERY)
         self._load_cursor()
 
     def _load_cursor(self) -> None:
@@ -78,33 +102,21 @@ class WindowsSecurityMonitor(BaseMonitor):
                 pass
         os.replace(temp, self.cursor_path)
 
-    @staticmethod
-    def _powershell_executable() -> str:
-        for candidate in ("powershell.exe", "pwsh.exe", "powershell", "pwsh"):
-            found = shutil.which(candidate)
-            if found:
-                return found
-        raise RuntimeError("PowerShell was not found; Windows Security monitoring is unavailable.")
-
     def poll(self) -> list[TripWireEvent]:
         now = utc_now()
         if self._cursor_time:
-            start = max(self._cursor_time - timedelta(seconds=2), now - timedelta(days=1))
+            start = max(self._cursor_time - timedelta(seconds=2), now - MAX_CATCH_UP)
         else:
             start = now - timedelta(seconds=self.lookback_seconds)
-        env = os.environ.copy()
-        env["TW_START_TIME"] = start.isoformat()
-        executable = self._powershell_executable()
-        result = subprocess.run(
-            [executable, "-NoLogo", "-NoProfile", "-NonInteractive", "-WindowStyle", "Hidden", "-Command", _QUERY],
-            capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=20, env=env, check=False,
-            **hidden_subprocess_kwargs(),
-        )
-        if result.returncode != 0:
-            message = (result.stderr or result.stdout or "PowerShell query failed").strip()
-            raise RuntimeError(f"Cannot read Windows Security events (check Event Log Readers/admin rights): {message}")
         try:
-            rows = json.loads(result.stdout.strip() or "[]")
+            output = self._session.query("security", start.isoformat())
+        except RuntimeError as exc:
+            raise RuntimeError(
+                "Cannot read Windows Security events. Add this account to the 'Event Log Readers' group "
+                f"(the 'Auto-start at sign-in' setup offers this) or run elevated: {exc}"
+            ) from exc
+        try:
+            rows = json.loads(output.strip() or "[]")
         except json.JSONDecodeError as exc:
             raise RuntimeError(f"Could not parse Windows event query output: {exc}") from exc
         if isinstance(rows, dict):
@@ -131,13 +143,27 @@ class WindowsSecurityMonitor(BaseMonitor):
         events: list[TripWireEvent] = []
         for timestamp, record_id, event_id, data in parsed:
             event = self._normalize(timestamp, record_id, event_id, data)
-            if event:
+            if event and not self._is_duplicate_unlock(event):
                 events.append(event)
             self._cursor_time = timestamp
             self._cursor_record_id = record_id
         if parsed:
             self._save_cursor()
         return events
+
+    def _is_duplicate_unlock(self, event: TripWireEvent) -> bool:
+        """Windows logs one unlock as 4624 type 7 and, with extra auditing, 4801."""
+        if event.event_type != "SESSION_UNLOCKED":
+            return False
+        key = (event.username or "").casefold()
+        cutoff = event.timestamp - UNLOCK_DEDUPE_WINDOW
+        self._recent_unlocks = {user: stamp for user, stamp in self._recent_unlocks.items() if stamp >= cutoff}
+        previous = self._recent_unlocks.get(key)
+        self._recent_unlocks[key] = event.timestamp
+        return previous is not None and abs(event.timestamp - previous) <= UNLOCK_DEDUPE_WINDOW
+
+    def close(self) -> None:
+        self._session.close()
 
     @staticmethod
     def _event_data(xml_text: str) -> dict[str, str]:

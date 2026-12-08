@@ -3,7 +3,7 @@
 TripWire OS is a modular, local-first laptop intrusion detection and physical boot hardening suite. It combines a lightweight headless Python agent (`tripwire` / `tripwire-agent` CLI), a Tkinter desktop companion app (`TripWire OS`), and guarded PowerShell helpers for Windows logon scheduling and OS-aware BitLocker setup.
 
 **Downloads & Releases Hub (GitHub Pages):** https://rauell1.github.io/tripwire-os/  
-**GitHub Releases (SHA-256 signed):** https://github.com/rauell1/tripwire-os/releases
+**GitHub Releases (SHA-256 checksummed, with build provenance attestations):** https://github.com/rauell1/tripwire-os/releases
 
 > **Privacy and safety defaults:** the webcam is disabled by default. Enable it explicitly in the app or config, keep the operating-system camera indicator visible, and follow local law and workplace/household consent requirements. TripWire OS is designed for a device you own or administer; it does not bypass logins, hide itself, or disable camera/privacy controls. Vault images and logs are ordinary files and are **not encrypted by TripWire**; use an encrypted external volume and protect its physical access. Without a verified external vault, events are queued locally and image capture is skipped by default.
 
@@ -21,7 +21,7 @@ The background agent handles low-overhead event polling and structured evidence 
 
 - **Headless Agent & CLI (`tripwire` and `tripwire-agent`):**
   - Windows Security log polling for failed/successful interactive logons and workstation lock/unlock events (`4625`, `4624`, `4800`, `4801`), with off-hours and recent-failure correlation flags (`off_hours`, `success_after_recent_failure`).
-  - Linux auth-log monitoring for common SSH/PAM failures and successes, sysfs detection of USB/removable block-device arrival/removal (even before mounting), and external-mount detection.
+  - Linux auth-log monitoring for common SSH/PAM failures and successes (from `/var/log/auth.log` or `/var/log/secure`, or the systemd journal on distributions without them), sysfs detection of USB/removable block-device arrival/removal (even before mounting), and external-mount detection (reported as `EXTERNAL_MOUNT_ADDED`/`EXTERNAL_MOUNT_REMOVED` so one USB insert is not logged twice).
   - USB storage arrival/removal monitoring on Windows and Linux, plus external-mount detection on Linux/macOS. Devices already attached at startup are baselined so only subsequent transitions are reported.
   - Rate-limited, opt-in webcam evidence capture via optional OpenCV. Failed events are always logged even when the camera is disabled, busy, covered, or unavailable.
   - Verified external vault layout (`TripWire_Vault/`) with JSONL, CSV, and per-event JSON records, plus a local metadata-only fallback queue when the external drive is disconnected.
@@ -49,7 +49,7 @@ src/tripwire/
 docs/               GitHub Pages downloads and releases hub (live-synced with GitHub Releases)
 scripts/            PyInstaller entry point for standalone Windows releases
 tests/              unit tests for config, engine, monitors, storage, and updater
-.github/workflows/  CI tests, SHA-256 signed release pipeline, and GitHub Pages deployment
+.github/workflows/  CI tests, SHA-256 checksummed release pipeline, and GitHub Pages deployment
 ```
 
 The monitor, storage, and event layers are pluggable. Additional detectors can implement `BaseMonitor.poll()`, and new alert or storage backends can be added without coupling them to the UI.
@@ -120,9 +120,11 @@ tripwire update --apply                # download, verify SHA-256, and install t
 tripwire gui                           # open the TripWire OS desktop companion
 ```
 
-Windows Security log access may require membership in **Event Log Readers** or an elevated terminal. For per-user Windows startup, use the **Run at sign-in** button in the app or run `src/tripwire/scripts/install-agent-task.ps1` in PowerShell. It registers an interactive current-user `AtLogOn` scheduled task (supporting both Python installs and the standalone `.exe`), and `uninstall-agent-task.ps1` removes it after confirmation.
+Only one agent runs per user account: a second `tripwire agent` (for example the desktop app's **Start agent** while the sign-in task is already running) exits with code 3. Stop a running agent cleanly with the app's **Stop agent** button, which works for agents started anywhere, or by creating the file `agent.stop` in the TripWire state folder; the agent flushes pending summaries before exiting. The agent writes a heartbeat with its PID and any monitor errors to `agent-status.json` in the same folder, which the app shows on the Overview page.
 
-## Direct GitHub updates and SHA-256 signing
+Reading the Windows Security log requires membership in the built-in **Event Log Readers** group (or an elevated process). The sign-in task runs with standard rights, so its installer checks access and offers a one-time administrator step that adds your account to that group; sign out and back in afterwards. The same step enables the **Logon** and **Other Logon/Logoff Events** audit policies. Windows leaves the second one off by default, and without it **Screen Locked** (4800) events are not recorded. Unlocks are detected from logon type 7 either way, and each unlock is logged once. For per-user Windows startup, use the **Run at sign-in** button in the app or run `src/tripwire/scripts/install-agent-task.ps1` in PowerShell. It registers an interactive current-user `AtLogOn` scheduled task (supporting both Python installs and the standalone `.exe`), and `uninstall-agent-task.ps1` removes it after confirmation.
+
+## Direct GitHub updates and SHA-256 verification
 
 Every tagged release (`v*`) is built by GitHub Actions with:
 

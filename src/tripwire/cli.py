@@ -6,11 +6,14 @@ import argparse
 import json
 import logging
 from logging.handlers import RotatingFileHandler
+import os
 import platform
+import signal
 import sys
-import time
+import threading
 from datetime import datetime, timezone
 from pathlib import Path
+from typing import Callable
 
 from . import __version__
 from .config import ConfigError, AppConfig, default_config_path, default_state_dir, load_config, save_config
@@ -18,6 +21,7 @@ from .hardening.profile import inspect_host
 from .models import TripWireEvent
 from .monitors.factory import create_monitors
 from .core.engine import TripWireEngine
+from .core.instance import agent_lock, clear_stop_request, stop_file, write_agent_status
 from .core.updater import (
     PAGES_URL,
     UpdateError,
@@ -63,7 +67,7 @@ def build_parser() -> argparse.ArgumentParser:
     vault_sub = vault.add_subparsers(dest="vault_command", required=True)
     check = vault_sub.add_parser("check", help="Verify volume identity, space, and optionally write access.")
     check.add_argument("--write-test", action="store_true", help="Create, flush, and remove a temporary test file.")
-    init_vault = vault_sub.add_parser("init", help="Create the TripWire_Vault folder layout.")
+    vault_sub.add_parser("init", help="Create the TripWire_Vault folder layout.")
 
     test_event = subparsers.add_parser("test-event", help="Create a synthetic event (dry-run unless explicitly requested).")
     _add_config_argument(test_event)
@@ -88,7 +92,7 @@ def _load_for_args(args: argparse.Namespace) -> tuple[AppConfig, Path]:
     return config, config_path
 
 
-def _logger(persistent: bool = True) -> logging.Logger:
+def _logger(persistent: bool = True, state_dir: Path | None = None) -> logging.Logger:
     logger = logging.getLogger("tripwire.agent")
     logger.setLevel(logging.INFO)
     if logger.handlers:
@@ -99,7 +103,7 @@ def _logger(persistent: bool = True) -> logging.Logger:
     logger.addHandler(stream)
     if not persistent:
         return logger
-    state = default_state_dir()
+    state = state_dir or default_state_dir()
     state.mkdir(parents=True, exist_ok=True)
     if sys.platform != "win32":
         try:
@@ -123,47 +127,109 @@ def _close_monitors(monitors: list, logger: logging.Logger) -> None:
             logger.debug("Monitor close failed: %s", exc)
 
 
+def _install_stop_signals(stop: threading.Event, logger: logging.Logger) -> None:
+    """Turn SIGTERM (and SIGBREAK on Windows) into a clean, flushing shutdown."""
+
+    def handler(signum, _frame) -> None:
+        logger.info("Received signal %s; stopping cleanly.", signum)
+        stop.set()
+
+    for name in ("SIGTERM", "SIGBREAK", "SIGHUP"):
+        signum = getattr(signal, name, None)
+        if signum is None:
+            continue
+        try:
+            signal.signal(signum, handler)
+        except (OSError, ValueError):
+            pass  # not in the main thread or unsupported on this platform
+
+
+def _status_writer(state_dir: Path, monitors: list) -> "Callable[[TripWireEngine, list[str]], None]":
+    started = datetime.now(timezone.utc).isoformat().replace("+00:00", "Z")
+
+    def write(engine: TripWireEngine, _errors: list[str], *, running: bool = True) -> None:
+        write_agent_status(state_dir, {
+            "running": running,
+            "pid": os.getpid(),
+            "version": __version__,
+            "executable": sys.executable,
+            "started_at": started,
+            "last_poll_at": datetime.now(timezone.utc).isoformat().replace("+00:00", "Z"),
+            "monitors": [getattr(monitor, "name", type(monitor).__name__) for monitor in monitors],
+            "monitor_errors": dict(engine.monitor_errors),
+        })
+
+    return write
+
+
 def _run_agent(args: argparse.Namespace, config: AppConfig) -> int:
     state_dir = Path(args.state_dir).expanduser() if args.state_dir else default_state_dir()
     state_dir.mkdir(parents=True, exist_ok=True)
-    storage = VaultStorage(config.storage, state_dir=state_dir)
-    monitors = create_monitors(config, state_dir=state_dir)
-    logger = _logger(persistent=not args.dry_run)
-    engine = TripWireEngine(config, monitors, storage, dry_run=args.dry_run, logger=logger)
-    if args.once:
-        try:
-            events, errors = engine.poll_once()
-            engine.flush_pending()
-            if args.dry_run:
-                for event in events:
-                    print(json.dumps(event.to_record(), ensure_ascii=False, default=str))
-            for error in errors:
-                print(f"Monitor warning: {error}", file=sys.stderr)
-            if not monitors:
-                print(f"No event monitors are enabled/supported on {platform.system()}.", file=sys.stderr)
-            return 1 if errors else 0
-        finally:
-            _close_monitors(monitors, logger)
-    if not monitors:
-        logger.warning("No event monitors are enabled/supported on %s; agent will remain idle.", platform.system())
+    logger = _logger(persistent=not args.dry_run, state_dir=state_dir)
+
+    # Only one evidence-writing agent per user: two agents would duplicate
+    # events and photos and race on the vault logs and monitor cursors.
+    lock = None
+    if not args.dry_run:
+        lock = agent_lock(state_dir)
+        # A short wait covers the desktop app's momentary lock probe.
+        if not lock.acquire(timeout=3.0):
+            message = "Another TripWire agent is already running for this user; not starting a second one."
+            logger.warning(message)
+            print(message, file=sys.stderr)
+            return 3
     try:
-        if args.dry_run:
-            logger.info("TripWire dry-run started; event records are printed only and no evidence is written.")
-            while True:
+        storage = VaultStorage(config.storage, state_dir=state_dir)
+        monitors = create_monitors(config, state_dir=state_dir)
+        engine = TripWireEngine(config, monitors, storage, dry_run=args.dry_run, logger=logger)
+        if args.once:
+            try:
                 events, errors = engine.poll_once()
-                for event in events:
-                    print(json.dumps(event.to_record(), ensure_ascii=False, default=str), flush=True)
+                engine.flush_pending()
+                if args.dry_run:
+                    for event in events:
+                        print(json.dumps(event.to_record(), ensure_ascii=False, default=str))
                 for error in errors:
-                    print(f"Monitor warning: {error}", file=sys.stderr, flush=True)
-                time.sleep(config.agent.poll_interval_seconds)
-        else:
-            engine.run_forever()
-    except KeyboardInterrupt:
-        logger.info("Interrupted by user.")
+                    print(f"Monitor warning: {error}", file=sys.stderr)
+                if not monitors:
+                    print(f"No event monitors are enabled/supported on {platform.system()}.", file=sys.stderr)
+                return 1 if errors else 0
+            finally:
+                _close_monitors(monitors, logger)
+        if not monitors:
+            logger.warning("No event monitors are enabled/supported on %s; agent will remain idle.", platform.system())
+        stop = threading.Event()
+        _install_stop_signals(stop, logger)
+        try:
+            if args.dry_run:
+                logger.info("TripWire dry-run started; event records are printed only and no evidence is written.")
+                try:
+                    while not stop.is_set():
+                        events, errors = engine.poll_once()
+                        for event in events:
+                            print(json.dumps(event.to_record(), ensure_ascii=False, default=str), flush=True)
+                        for error in errors:
+                            print(f"Monitor warning: {error}", file=sys.stderr, flush=True)
+                        stop.wait(config.agent.poll_interval_seconds)
+                finally:
+                    _close_monitors(monitors, logger)
+            else:
+                clear_stop_request(state_dir)
+                heartbeat = _status_writer(state_dir, monitors)
+                try:
+                    engine.run_forever(stop, stop_file=stop_file(state_dir), heartbeat=heartbeat)
+                finally:
+                    clear_stop_request(state_dir)
+                    try:
+                        heartbeat(engine, [], running=False)
+                    except OSError:
+                        pass
+        except KeyboardInterrupt:
+            logger.info("Interrupted by user.")
+        return 0
     finally:
-        if args.dry_run:
-            _close_monitors(monitors, logger)
-    return 0
+        if lock is not None:
+            lock.release()
 
 
 def _status(config: AppConfig, config_path: Path, as_json: bool) -> int:

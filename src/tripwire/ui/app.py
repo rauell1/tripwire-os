@@ -6,7 +6,6 @@ import json
 import os
 import platform
 import shutil
-import signal
 import subprocess
 import sys
 import threading
@@ -20,8 +19,9 @@ from tkinter import filedialog, messagebox, ttk
 from typing import Any, Callable
 
 from .. import __version__
-from ..config import AppConfig, default_state_dir, load_config, save_config
+from ..config import default_state_dir, load_config, save_config
 from ..core.camera import CameraCapture
+from ..core.instance import agent_is_running, clear_stop_request, read_agent_status, request_agent_stop
 from ..core.process import clean_pyinstaller_env, hidden_subprocess_kwargs
 from ..core.updater import (
     PAGES_URL,
@@ -39,7 +39,7 @@ from ..hardening.bitlocker import HardeningError, launch_bitlocker_setup
 from ..hardening.profile import HostProtectionProfile, inspect_host
 from ..models import TripWireEvent
 from ..storage.vault import VaultStorage
-from ..storage.volume import candidate_mounts
+from ..storage.volume import VolumeStatus, candidate_mounts
 
 EVENT_LABELS: dict[str, str] = {
     "LOGIN_FAILED": "Wrong Password Attempt",
@@ -73,6 +73,9 @@ CAMERA_STATUS_LABELS: dict[str, str] = {
     "camera_read_failed": "Camera returned no frame",
     "not_applicable": "Not applicable",
     "dry_run": "Dry run",
+    "capture_write_failed": "Photo could not be saved",
+    "capture_encode_failed": "Photo could not be encoded",
+    "camera_error": "Camera error",
 }
 
 CAPTURE_TRIGGER_CHOICES: list[tuple[str, str]] = [
@@ -512,6 +515,17 @@ class TripWireApp:
         self._pages: dict[str, ttk.Frame] = {}
         self._nav_buttons: dict[str, tuple[tk.Frame, tk.Frame, tk.Label]] = {}
         self._current_page = "overview"
+        # Results of the last background refresh; the UI thread never blocks on
+        # disk, findmnt/diskutil or PowerShell calls during periodic refreshes.
+        self._last_status: VolumeStatus = VolumeStatus(False, None, None, reason="Checking vault...")
+        self._last_records: list[dict[str, Any]] = []
+        self._agent_lock_held = False
+        self._agent_heartbeat: dict[str, Any] | None = None
+        self._refresh_busy = False
+        self._refresh_again = False
+        self._select_after_refresh: str | None = None
+        self._protection_busy = False
+        self._stop_deadline: float | None = None
 
         self.root.title(f"TripWire OS v{__version__}")
         self.root.geometry("1160x790")
@@ -932,6 +946,8 @@ class TripWireApp:
             "SESSION_LOCKED",
             "USB_STORAGE_CONNECTED",
             "USB_STORAGE_DISCONNECTED",
+            "EXTERNAL_MOUNT_ADDED",
+            "EXTERNAL_MOUNT_REMOVED",
             "TEST_CAMERA_CAPTURE",
             "TEST_ALERT",
         ):
@@ -944,14 +960,14 @@ class TripWireApp:
             values=list(self._filter_map.keys()),
         )
         self.event_filter.pack(side="left", padx=(6, 12))
-        self.event_filter.bind("<<ComboboxSelected>>", lambda _event: self._refresh_events())
+        self.event_filter.bind("<<ComboboxSelected>>", lambda _event: self._render_events())
 
         ttk.Label(filter_row, text="Date:").pack(side="left")
         self.date_filter_var = tk.StringVar(value="")
         date_entry = ttk.Entry(filter_row, textvariable=self.date_filter_var, width=12)
         date_entry.pack(side="left", padx=6)
-        date_entry.bind("<Return>", lambda _event: self._refresh_events())
-        ttk.Button(filter_row, text="Apply", command=self._refresh_events).pack(side="left", padx=3)
+        date_entry.bind("<Return>", lambda _event: self._render_events())
+        ttk.Button(filter_row, text="Apply", command=self._render_events).pack(side="left", padx=3)
         ttk.Button(filter_row, text="Clear", command=self._clear_filters).pack(side="left", padx=3)
         ttk.Button(filter_row, text="Open vault folder", command=self._open_vault).pack(side="right")
         ttk.Button(filter_row, text="Send Test Alert", command=self._send_test_alert).pack(side="right", padx=(0, 8))
@@ -1185,8 +1201,18 @@ class TripWireApp:
             self.update_status_var.set(f"You are up to date (v{__version__}).")
 
     def _finish_update_and_exit(self) -> None:
+        # Stop every agent (including one started by the sign-in task) so the
+        # executable can be swapped and no old-version agent keeps running.
+        if self._agent_running():
+            try:
+                request_agent_stop(self.state_dir)
+            except OSError:
+                pass
         if self.agent_process is not None and self.agent_process.poll() is None:
-            self._stop_agent()
+            try:
+                self.agent_process.wait(timeout=8)
+            except subprocess.TimeoutExpired:
+                self.agent_process.terminate()
         self.root.destroy()
 
     def _install_update(self) -> None:
@@ -1219,7 +1245,7 @@ class TripWireApp:
                     stage_callback=on_stage,
                 )
                 relaunch = ["--config", str(self.config_path)] if self.config_path else []
-                should_exit, message = apply_update(verified_file, relaunch_args=relaunch)
+                should_exit, message = apply_update(verified_file, relaunch_args=relaunch, restart_agent_task=True)
                 self.root.after(0, lambda: self._on_update_install_done(dialog, should_exit, message, None))
             except UpdateError as exc:
                 self.root.after(0, lambda err=exc: self._on_update_install_done(dialog, False, "", str(err)))
@@ -1243,20 +1269,64 @@ class TripWireApp:
         dialog.show_ready_to_restart(should_exit, message)
 
     def _refresh_all(self) -> None:
-        self._refresh_storage()
-        self._refresh_agent_status()
-        self._refresh_events()
+        self._request_refresh()
         self._refresh_protection()
         self._update_overview()
 
     def _periodic_refresh(self) -> None:
         if not self.root.winfo_exists():
             return
+        self._request_refresh()
+        self.root.after(5000, self._periodic_refresh)
+
+    def _request_refresh(self) -> None:
+        """Gather vault, evidence and agent state on a worker thread, then apply it."""
+        if self._refresh_busy:
+            self._refresh_again = True
+            return
+        self._refresh_busy = True
+        storage = self.storage
+        state_dir = self.state_dir
+
+        def worker() -> None:
+            snapshot: dict[str, Any] = {}
+            try:
+                snapshot["status"] = storage.status()
+                snapshot["records"] = storage.recent_records(limit=500)
+            except Exception as exc:
+                snapshot["records_error"] = str(exc)
+            try:
+                snapshot["lock_held"] = agent_is_running(state_dir)
+            except OSError:
+                snapshot["lock_held"] = False
+            snapshot["heartbeat"] = read_agent_status(state_dir)
+            try:
+                self.root.after(0, lambda: self._apply_refresh(snapshot))
+            except (RuntimeError, tk.TclError):
+                pass  # window closed while the worker was running
+
+        threading.Thread(target=worker, name="tripwire-ui-refresh", daemon=True).start()
+
+    def _apply_refresh(self, snapshot: dict[str, Any]) -> None:
+        self._refresh_busy = False
+        if not self.root.winfo_exists():
+            return
+        if "status" in snapshot:
+            self._last_status = snapshot["status"]
+        if "records" in snapshot:
+            self._last_records = snapshot["records"]
+        self._agent_lock_held = bool(snapshot.get("lock_held"))
+        self._agent_heartbeat = snapshot.get("heartbeat")
         self._refresh_storage()
         self._refresh_agent_status()
-        self._refresh_events()
+        if "records_error" in snapshot:
+            self.event_count_var.set(f"Could not read evidence records: {snapshot['records_error']}")
+        else:
+            self._render_events()
         self._update_overview()
-        self.root.after(5000, self._periodic_refresh)
+        if self._refresh_again:
+            self._refresh_again = False
+            self._request_refresh()
 
     def _save_config(self) -> None:
         self.config.validate()
@@ -1295,11 +1365,16 @@ class TripWireApp:
             messagebox.showerror("Invalid settings", str(exc), parent=self.root)
 
     def _update_overview(self) -> None:
-        running = self.agent_process is not None and self.agent_process.poll() is None
-        self.agent_card_var.set("Running" if running else "Stopped")
-        self._set_card_tone(self.agent_card_lbl, "ok" if running else "warn")
+        running = self._agent_running()
+        warnings = self._agent_warnings() if running else {}
+        if running and warnings:
+            self.agent_card_var.set("Running with warnings")
+            self._set_card_tone(self.agent_card_lbl, "warn")
+        else:
+            self.agent_card_var.set("Running" if running else "Stopped")
+            self._set_card_tone(self.agent_card_lbl, "ok" if running else "warn")
 
-        status = self.storage.status()
+        status = self._last_status
         self.vault_card_var.set("Connected & Ready" if status.available else "Not Connected")
         self._set_card_tone(self.vault_card_lbl, "ok" if status.available else "warn")
 
@@ -1319,8 +1394,6 @@ class TripWireApp:
         self._set_badge("agent", running)
         self._set_badge("protection", prot_done)
 
-        if not running:
-            self.agent_status_var.set("Agent is stopped. Click 'Start agent' to begin monitoring this session, or click 'Auto-start at sign-in' on Windows.")
         if status.available:
             self.top_status.set(f"USB Vault Ready ({status.free_mb:.0f} MB free)" if status.free_mb is not None else "USB Vault Ready")
         else:
@@ -1336,19 +1409,43 @@ class TripWireApp:
             f"Host OS: {system}  |  Photo triggers: {triggers_text}  |  Photo cooldown: {self.config.agent.capture_cooldown_seconds}s  |  Quiet hours: {self.config.agent.off_hours_start} to {self.config.agent.off_hours_end}"
         )
 
+    def _agent_running(self) -> bool:
+        """True if this window's agent or any other agent for this user is running."""
+        own = self.agent_process is not None and self.agent_process.poll() is None
+        return own or self._agent_lock_held
+
+    def _agent_warnings(self) -> dict[str, str]:
+        heartbeat = self._agent_heartbeat or {}
+        errors = heartbeat.get("monitor_errors") if heartbeat.get("running") else None
+        return {str(k): str(v) for k, v in errors.items()} if isinstance(errors, dict) else {}
+
     def _refresh_agent_status(self) -> None:
+        exited_code = None
         if self.agent_process is not None and self.agent_process.poll() is not None:
-            code = self.agent_process.returncode
+            exited_code = self.agent_process.returncode
             self.agent_process = None
-            self.start_button.configure(state="normal")
-            self.stop_button.configure(state="disabled")
-            self.agent_status_var.set(f"Agent exited (code {code}). Click 'Open agent log' to see permission or monitor details.")
-        elif self.agent_process is not None:
-            self.start_button.configure(state="disabled")
-            self.stop_button.configure(state="normal")
-            self.agent_status_var.set(f"Agent is running quietly in the background (PID {self.agent_process.pid}).")
+            self._close_agent_log_handle()
+        own = self.agent_process is not None
+        running = self._agent_running()
+        self.start_button.configure(state="disabled" if running else "normal")
+        self.stop_button.configure(state="normal" if running else "disabled")
+        if own:
+            message = f"Agent is running quietly in the background (PID {self.agent_process.pid})."
+        elif running:
+            pid = (self._agent_heartbeat or {}).get("pid")
+            message = ("An agent started outside this window (for example by auto-start at sign-in) is running"
+                       + (f" (PID {pid})." if pid else ".") + " 'Stop agent' asks it to stop cleanly.")
+        elif exited_code == 3:
+            message = "Another TripWire agent was already running, so the new one exited. Refreshing status..."
+        elif exited_code is not None:
+            message = f"Agent exited (code {exited_code}). Click 'Open agent log' to see permission or monitor details."
+        else:
+            message = "Agent is stopped. Click 'Start agent' to begin monitoring this session, or click 'Auto-start at sign-in' on Windows."
+        warnings = self._agent_warnings() if running else {}
+        if warnings:
+            message += "\n\nWarning: " + " | ".join(f"{name}: {text}" for name, text in warnings.items())
+        self.agent_status_var.set(message)
         self._refresh_agent_log()
-        self._update_overview()
 
     def _refresh_agent_log(self) -> None:
         if not hasattr(self, "agent_log_var"):
@@ -1372,12 +1469,23 @@ class TripWireApp:
             return
         self._open_path(log_path)
 
+    def _close_agent_log_handle(self) -> None:
+        handle, self.agent_log_handle = self.agent_log_handle, None
+        if handle is not None:
+            try:
+                handle.close()
+            except OSError:
+                pass
+
     def _start_agent(self) -> None:
-        if self.agent_process is not None and self.agent_process.poll() is None:
+        if self._agent_running():
+            messagebox.showinfo("Agent already running", "A TripWire agent is already running for this account.", parent=self.root)
             return
         try:
             self._save_config()
             self.state_dir.mkdir(parents=True, exist_ok=True)
+            clear_stop_request(self.state_dir)
+            self._close_agent_log_handle()
             log_path = self.state_dir / "agent-console.log"
             self.agent_log_handle = log_path.open("a", encoding="utf-8")
             env = clean_pyinstaller_env()
@@ -1397,26 +1505,61 @@ class TripWireApp:
                 env=env,
                 creationflags=flags,
             )
-            self.start_button.configure(state="disabled")
-            self.stop_button.configure(state="normal")
             self._refresh_agent_status()
+            self._update_overview()
+            self.root.after(1500, self._request_refresh)
         except (OSError, ValueError) as exc:
+            self._close_agent_log_handle()
             messagebox.showerror("Could not start agent", str(exc), parent=self.root)
 
     def _stop_agent(self) -> None:
-        if self.agent_process is None or self.agent_process.poll() is not None:
+        """Ask any running agent to stop cleanly through the shared stop file.
+
+        A clean stop lets the agent flush its pending failed-login summary and
+        close its monitors. An agent started by this window is terminated only
+        if it has not exited after a grace period.
+        """
+        if not self._agent_running():
             return
         try:
-            if os.name == "nt" and hasattr(signal, "CTRL_BREAK_EVENT"):
-                try:
-                    self.agent_process.send_signal(signal.CTRL_BREAK_EVENT)
-                except OSError:
-                    self.agent_process.terminate()
-            else:
-                self.agent_process.terminate()
+            request_agent_stop(self.state_dir)
         except OSError as exc:
             messagebox.showerror("Could not stop agent", str(exc), parent=self.root)
-        self.root.after(700, self._refresh_agent_status)
+            return
+        self.stop_button.configure(state="disabled")
+        self.agent_status_var.set("Stopping agent...")
+        self._stop_deadline = time.monotonic() + 8.0
+        self.root.after(500, self._check_agent_stopped)
+
+    def _check_agent_stopped(self) -> None:
+        own_alive = self.agent_process is not None and self.agent_process.poll() is None
+        try:
+            lock_held = agent_is_running(self.state_dir)
+        except OSError:
+            lock_held = False
+        self._agent_lock_held = lock_held
+        if not own_alive and not lock_held:
+            self._stop_deadline = None
+            clear_stop_request(self.state_dir)
+            self._refresh_agent_status()
+            self._update_overview()
+            return
+        if self._stop_deadline is not None and time.monotonic() >= self._stop_deadline:
+            self._stop_deadline = None
+            if own_alive:
+                try:
+                    self.agent_process.terminate()
+                except OSError:
+                    pass
+            else:
+                messagebox.showwarning(
+                    "Agent still running",
+                    "The agent did not stop within a few seconds. It may be busy; check again shortly or stop the TripWireAgent scheduled task.",
+                    parent=self.root,
+                )
+            self.root.after(700, self._request_refresh)
+            return
+        self.root.after(500, self._check_agent_stopped)
 
     def _resource_script(self, name: str) -> Path:
         if getattr(sys, "frozen", False) and hasattr(sys, "_MEIPASS"):
@@ -1470,13 +1613,13 @@ class TripWireApp:
             messagebox.showerror("Task query failed", str(exc), parent=self.root)
 
     def _refresh_events(self) -> None:
+        """Reload evidence records in the background (Refresh button and after writes)."""
+        self._request_refresh()
+
+    def _render_events(self) -> None:
         if not hasattr(self, "events_tree"):
             return
-        try:
-            records = self.storage.recent_records(limit=500)
-        except Exception as exc:
-            self.event_count_var.set(f"Could not read evidence records: {exc}")
-            return
+        records = self._last_records
         selected_filter_label = self.event_filter_var.get() if hasattr(self, "event_filter_var") else "All Events"
         event_filter = self._filter_map.get(selected_filter_label, "ALL")
         date_filter = self.date_filter_var.get().strip() if hasattr(self, "date_filter_var") else ""
@@ -1486,6 +1629,8 @@ class TripWireApp:
             except ValueError:
                 self.event_count_var.set("Date filter must be YYYY-MM-DD")
                 return
+        previous_selection = self.events_tree.selection()
+        wanted = self._select_after_refresh or (previous_selection[0] if previous_selection else None)
         for item in self.events_tree.get_children():
             self.events_tree.delete(item)
         self._events_by_id = {}
@@ -1498,6 +1643,8 @@ class TripWireApp:
             if date_filter and not timestamp.startswith(date_filter):
                 continue
             event_id = str(record.get("event_id") or f"row-{shown}")
+            if event_id in self._events_by_id:
+                continue
             self._events_by_id[event_id] = record
             self.events_tree.insert("", "end", iid=event_id, values=(
                 timestamp.replace("T", " ").replace("Z", " UTC"),
@@ -1507,6 +1654,12 @@ class TripWireApp:
                 friendly_risk_flags(record.get("risk_flags")),
             ))
             shown += 1
+        if wanted and wanted in self._events_by_id:
+            self.events_tree.selection_set(wanted)
+            if wanted == self._select_after_refresh:
+                self.events_tree.see(wanted)
+                self._on_select_event()
+            self._select_after_refresh = None
         if shown == 0:
             self.event_count_var.set("No matching events yet. Click 'Send Test Alert' to verify logging.")
         else:
@@ -1515,7 +1668,7 @@ class TripWireApp:
     def _clear_filters(self) -> None:
         self.event_filter_var.set("All Events")
         self.date_filter_var.set("")
-        self._refresh_events()
+        self._render_events()
 
     def _send_test_alert(self) -> None:
         event = TripWireEvent(
@@ -1525,10 +1678,8 @@ class TripWireApp:
         )
         event.camera_status = "not_requested"
         saved, message = self.storage.record_event(event)
+        self._select_after_refresh = event.event_id
         self._refresh_events()
-        if event.event_id in self._events_by_id:
-            self.events_tree.selection_set(event.event_id)
-            self._on_select_event()
         messagebox.showinfo(
             "Test alert recorded",
             f"Test alert {'saved to USB vault' if saved else 'queued locally'}.\n{message}",
@@ -1613,10 +1764,22 @@ class TripWireApp:
             self.mount_path_var.set(selected)
 
     def _scan_candidates(self) -> None:
-        try:
-            candidates = candidate_mounts()
-        except Exception:
-            candidates = []
+        """Enumerate drives on a worker thread (findmnt/diskutil can be slow)."""
+        self.candidate_var.set("Scanning drives...")
+
+        def worker() -> None:
+            try:
+                candidates = candidate_mounts()
+            except Exception:
+                candidates = []
+            try:
+                self.root.after(0, lambda: self._apply_candidates(candidates))
+            except (RuntimeError, tk.TclError):
+                pass
+
+        threading.Thread(target=worker, name="tripwire-drive-scan", daemon=True).start()
+
+    def _apply_candidates(self, candidates: list[dict[str, str]]) -> None:
         self._candidate_items = candidates
         values = [
             f"{item.get('mount_path')}  ({item.get('label') or 'no label'}, {item.get('kind') or 'external drive'})"
@@ -1658,12 +1821,11 @@ class TripWireApp:
             self._save_config()
             status = self.storage.initialize()
             if not status.available:
-                self._refresh_storage()
+                self._show_storage_status(status)
                 messagebox.showerror("Vault setup failed", status.reason, parent=self.root)
                 return
             ok, write_msg = self.storage.test_write()
-            self._refresh_storage()
-            self._update_overview()
+            self._show_storage_status(status)
             if ok:
                 messagebox.showinfo(
                     "External vault ready",
@@ -1682,16 +1844,22 @@ class TripWireApp:
         self.config.storage.allow_unverified_mount = bool(self.unverified_var.get())
         try:
             self._save_config()
-            self._refresh_storage()
-            self._update_overview()
+            self._request_refresh()
             messagebox.showinfo("Storage settings saved", "Drive identity settings saved. Click 'Create / verify vault folders' next if needed.", parent=self.root)
         except Exception as exc:
             messagebox.showerror("Could not save storage settings", str(exc), parent=self.root)
 
+    def _show_storage_status(self, status: VolumeStatus) -> None:
+        """Apply a status the UI just obtained, then reload everything in the background."""
+        self._last_status = status
+        self._refresh_storage()
+        self._update_overview()
+        self._request_refresh()
+
     def _refresh_storage(self) -> None:
         if not hasattr(self, "storage_status_var"):
             return
-        status = self.storage.status()
+        status = self._last_status
         if status.available:
             free = f" ({status.free_mb:.1f} MB free)" if status.free_mb is not None else ""
             self.storage_status_var.set(
@@ -1721,8 +1889,7 @@ class TripWireApp:
             messagebox.showinfo("Vault ready", f"Created and verified:\n{status.vault_path}", parent=self.root)
         else:
             messagebox.showerror("Could not initialize vault", status.reason, parent=self.root)
-        self._refresh_storage()
-        self._update_overview()
+        self._show_storage_status(status)
 
     def _test_camera(self) -> None:
         status = self.storage.status()
@@ -1744,27 +1911,39 @@ class TripWireApp:
             dev_idx = int(self.camera_index_var.get().strip())
         except Exception:
             dev_idx = self.config.camera.device_index
-        event_id = f"test-{datetime.now().strftime('%Y%m%d%H%M%S')}"
-        target, logical = self.storage.capture_target(event_id, allow_local)
-        if target is None:
-            messagebox.showerror("No photo destination", "No safe photo destination is available.", parent=self.root)
-            return
-        result = CameraCapture().capture(target, dev_idx, writer=self.storage.write_capture)
-        event = TripWireEvent("TEST_CAMERA_CAPTURE", source="TripWire desktop webcam test", details={"synthetic": True})
-        event.camera_status = result.status
-        if result.success:
-            event.file_path = logical
-        else:
-            try:
-                self.storage.remove_capture(target)
-            except OSError:
-                pass
-        saved, storage_message = self.storage.record_event(event)
-        if result.success:
-            messagebox.showinfo("Webcam test complete", f"Photo saved: {logical}\nRecord: {'saved to USB vault' if saved else 'queued locally'}\n{storage_message}", parent=self.root)
-        else:
-            messagebox.showwarning("Webcam unavailable", f"{result.message or result.status}\nThe test attempt was logged.", parent=self.root)
-        self._refresh_events()
+        storage = self.storage
+        self.top_status.set("Testing webcam...")
+
+        def worker() -> None:
+            # Opening a camera can take several seconds; keep the window responsive.
+            event_id = f"test-{datetime.now().strftime('%Y%m%d%H%M%S')}"
+            target, logical = storage.capture_target(event_id, allow_local)
+            if target is None:
+                self.root.after(0, lambda: messagebox.showerror("No photo destination", "No safe photo destination is available.", parent=self.root))
+                return
+            result = CameraCapture().capture(target, dev_idx, writer=storage.write_capture)
+            event = TripWireEvent("TEST_CAMERA_CAPTURE", source="TripWire desktop webcam test", details={"synthetic": True})
+            event.camera_status = result.status
+            if result.success:
+                event.file_path = logical
+            else:
+                try:
+                    storage.remove_capture(target)
+                except OSError:
+                    pass
+            saved, storage_message = storage.record_event(event)
+
+            def finish() -> None:
+                self._select_after_refresh = event.event_id
+                self._refresh_events()
+                if result.success:
+                    messagebox.showinfo("Webcam test complete", f"Photo saved: {logical}\nRecord: {'saved to USB vault' if saved else 'queued locally'}\n{storage_message}", parent=self.root)
+                else:
+                    messagebox.showwarning("Webcam unavailable", f"{result.message or result.status}\nThe test attempt was logged.", parent=self.root)
+
+            self.root.after(0, finish)
+
+        threading.Thread(target=worker, name="tripwire-camera-test", daemon=True).start()
 
     def _relaunch_as_admin(self) -> None:
         if os.name != "nt":
@@ -1791,31 +1970,53 @@ class TripWireApp:
             messagebox.showerror("Could not relaunch as Administrator", str(exc), parent=self.root)
 
     def _refresh_protection(self) -> None:
-        try:
-            self.profile = inspect_host()
-            report = self.profile.summary()
+        """Run the read-only host checks (PowerShell can take seconds) off the UI thread."""
+        if self._protection_busy:
+            return
+        self._protection_busy = True
+        self.protection_next_var.set("Running read-only hardware and OS checks...")
+
+        def worker() -> None:
+            try:
+                profile: HostProtectionProfile | None = inspect_host()
+                error = None
+            except Exception as exc:
+                profile, error = None, str(exc)
+            try:
+                self.root.after(0, lambda: self._apply_protection(profile, error))
+            except (RuntimeError, tk.TclError):
+                pass
+
+        threading.Thread(target=worker, name="tripwire-protection-check", daemon=True).start()
+
+    def _apply_protection(self, profile: HostProtectionProfile | None, error: str | None) -> None:
+        self._protection_busy = False
+        if not self.root.winfo_exists():
+            return
+        if profile is not None:
+            self.profile = profile
+            report = profile.summary()
             can_enable = (
-                self.profile.os_name == "Windows"
-                and self.profile.bitlocker_supported is True
-                and self.profile.tpm_present is True
-                and self.profile.tpm_ready is True
-                and (self.profile.bitlocker_state or "").casefold() == "fullydecrypted"
-                and (self.profile.bitlocker_protection or "").casefold() != "on"
+                profile.os_name == "Windows"
+                and profile.bitlocker_supported is True
+                and profile.tpm_present is True
+                and profile.tpm_ready is True
+                and (profile.bitlocker_state or "").casefold() == "fullydecrypted"
+                and (profile.bitlocker_protection or "").casefold() != "on"
             )
             self.bitlocker_button.configure(state="normal" if can_enable else "disabled")
-            for key, (text, tone) in protection_card_states(self.profile).items():
+            for key, (text, tone) in protection_card_states(profile).items():
                 if key in self.prot_card_vars:
                     self.prot_card_vars[key].set(text)
                     self._set_card_tone(self.prot_card_labels[key], tone)
-            self.protection_next_var.set(protection_next_step_text(self.profile, can_enable))
+            self.protection_next_var.set(protection_next_step_text(profile, can_enable))
             if os.name == "nt" and hasattr(self, "relaunch_admin_button"):
-                self.relaunch_admin_button.configure(state="disabled" if self.profile.administrator else "normal")
-        except Exception as exc:
+                self.relaunch_admin_button.configure(state="disabled" if profile.administrator else "normal")
+        else:
             self.profile = None
-            if hasattr(self, "bitlocker_button"):
-                self.bitlocker_button.configure(state="disabled")
+            self.bitlocker_button.configure(state="disabled")
             self.protection_next_var.set("Hardware checks failed; BitLocker setup stays disabled until checks succeed.")
-            report = f"Could not inspect this laptop: {exc}"
+            report = f"Could not inspect this laptop: {error}"
         self.protection_report.configure(state="normal")
         self.protection_report.delete("1.0", "end")
         self.protection_report.insert("1.0", report)
@@ -1827,7 +2028,9 @@ class TripWireApp:
             messagebox.showinfo("Not applicable", "BitLocker is Windows-only. Follow the OS guidance shown in this tab.", parent=self.root)
             return
         if not self.profile:
+            messagebox.showinfo("Checks still running", "The read-only protection checks have not finished yet. Try again in a moment.", parent=self.root)
             self._refresh_protection()
+            return
         if (not self.profile or self.profile.os_name != "Windows" or self.profile.bitlocker_supported is not True
                 or self.profile.tpm_present is not True or self.profile.tpm_ready is not True
                 or (self.profile.bitlocker_state or "").casefold() != "fullydecrypted"
@@ -1878,12 +2081,15 @@ class TripWireApp:
     def _on_close(self) -> None:
         if self.agent_process is not None and self.agent_process.poll() is None:
             if messagebox.askyesno("Agent still running", "Stop the background agent started by this window before closing?", parent=self.root):
-                self._stop_agent()
-        if self.agent_log_handle:
-            try:
-                self.agent_log_handle.close()
-            except OSError:
-                pass
+                try:
+                    request_agent_stop(self.state_dir)
+                    self.agent_process.wait(timeout=8)
+                except (OSError, subprocess.TimeoutExpired):
+                    try:
+                        self.agent_process.terminate()
+                    except OSError:
+                        pass
+        self._close_agent_log_handle()
         self.root.destroy()
 
 

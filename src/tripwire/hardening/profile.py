@@ -6,8 +6,8 @@ import json
 import os
 import platform
 import shutil
+import re
 import subprocess
-import sys
 from dataclasses import asdict, dataclass, field
 from pathlib import Path
 from typing import Any
@@ -215,6 +215,8 @@ def _linux_profile() -> HostProtectionProfile:
     if findmnt and lsblk:
         root = _run([findmnt, "--noheadings", "--output", "SOURCE", "/"])
         source = root.stdout.strip() if root and root.returncode == 0 else ""
+        # btrfs (Fedora, openSUSE) reports "/dev/nvme0n1p3[/root]": drop the subvolume suffix.
+        source = re.sub(r"\[[^\]]*\]$", "", source)
         if source:
             detail = _run([lsblk, "--inverse", "--paths", "--noheadings", "--output", "NAME,FSTYPE,TYPE,MOUNTPOINTS", source])
             lines = detail.stdout.splitlines() if detail and detail.returncode == 0 else []

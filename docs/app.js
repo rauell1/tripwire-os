@@ -128,6 +128,11 @@
   }
 
   async function fetchChecksumsForRelease(release) {
+    // GitHub release downloads cannot be read by a browser page (the redirect
+    // carries no CORS header), so use the checksum block the release workflow
+    // writes into the release notes. The download is only a fallback.
+    const fromNotes = parseChecksums(release.body || "");
+    if (Object.keys(fromNotes).length > 0) return fromNotes;
     const shaAsset = (release.assets || []).find(function (a) {
       return a.name && a.name.toUpperCase() === "SHA256SUMS.TXT";
     });

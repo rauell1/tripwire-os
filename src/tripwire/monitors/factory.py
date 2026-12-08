@@ -31,8 +31,12 @@ def create_monitors(config: AppConfig, state_dir: str | Path | None = None) -> l
         if config.monitors.linux_usb_storage:
             monitors.append(LinuxUSBStorageMonitor())
         if config.monitors.linux_external_mounts:
-            monitors.append(ExternalMountMonitor())
+            # Report mounts as USB events only when the sysfs USB monitor is off.
+            if config.monitors.linux_usb_storage:
+                monitors.append(ExternalMountMonitor())
+            else:
+                monitors.append(ExternalMountMonitor("USB_STORAGE_CONNECTED", "USB_STORAGE_DISCONNECTED"))
     elif system == "darwin":
         if config.monitors.linux_external_mounts:
-            monitors.append(ExternalMountMonitor())
+            monitors.append(ExternalMountMonitor("USB_STORAGE_CONNECTED", "USB_STORAGE_DISCONNECTED"))
     return monitors

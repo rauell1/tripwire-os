@@ -68,4 +68,64 @@ $principal = New-ScheduledTaskPrincipal -UserId $account -LogonType Interactive 
 $settings = New-ScheduledTaskSettingsSet -StartWhenAvailable -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries -MultipleInstances IgnoreNew -ExecutionTimeLimit (New-TimeSpan -Seconds 0)
 Register-ScheduledTask -TaskName $taskName -Action $action -Trigger $trigger -Principal $principal -Settings $settings -Description 'TripWire OS user-session intrusion monitoring agent' -Force | Out-Null
 Write-Host "Registered '$taskName' for $account using $targetExe. Verify with: Get-ScheduledTask -TaskName $taskName" -ForegroundColor Green
+
+# The task runs with standard (limited) rights. Windows only lets
+# Administrators and members of the built-in 'Event Log Readers' group
+# (SID S-1-5-32-573, the name is localized) read the Security log, so
+# without that membership wrong-password detection cannot work.
+$canReadSecurity = $true
+try {
+    Get-WinEvent -LogName Security -MaxEvents 1 -ErrorAction Stop | Out-Null
+} catch {
+    if ($_.FullyQualifiedErrorId -notlike '*NoMatchingEventsFound*') { $canReadSecurity = $false }
+}
+
+Write-Host ''
+if ($canReadSecurity) {
+    Write-Host 'This account can already read the Windows Security log.' -ForegroundColor Green
+    Write-Host 'Optional: Screen Locked events need the "Other Logon/Logoff Events" audit policy, which Windows leaves off by default.'
+    $auditAnswer = Read-Host 'Type ENABLE AUDIT to turn it on (administrator prompt), or press Enter to skip'
+    $doGroup = $false
+    $doAudit = ($auditAnswer -ceq 'ENABLE AUDIT')
+} else {
+    Write-Host 'This account cannot read the Windows Security log, so wrong-password detection will NOT work yet.' -ForegroundColor Yellow
+    Write-Host "TripWire can add $account to the built-in 'Event Log Readers' group and make sure logon auditing is on."
+    Write-Host 'This needs one administrator prompt. It does not give TripWire any other administrator rights.'
+    $groupAnswer = Read-Host 'Type ALLOW EVENT LOG to do this now, or press Enter to skip'
+    $doGroup = ($groupAnswer -ceq 'ALLOW EVENT LOG')
+    $doAudit = $doGroup
+}
+
+if ($doGroup -or $doAudit) {
+    $quotedAccount = $account.Replace("'", "''")
+    $elevated = @"
+`$ErrorActionPreference = 'Continue'
+if (`$$doGroup) {
+    try {
+        Add-LocalGroupMember -SID 'S-1-5-32-573' -Member '$quotedAccount' -ErrorAction Stop
+        Write-Host 'Added $quotedAccount to Event Log Readers.' -ForegroundColor Green
+    } catch {
+        if (`$_.FullyQualifiedErrorId -like '*MemberExists*') { Write-Host 'Already a member of Event Log Readers.' -ForegroundColor Green }
+        else { Write-Host ('Could not add group membership: ' + `$_.Exception.Message) -ForegroundColor Red }
+    }
+}
+if (`$$doAudit) {
+    # Logon (4624/4625) and Other Logon/Logoff Events (4800/4801), by GUID so it works in every language.
+    auditpol.exe /set /subcategory:'{0CCE9215-69AE-11D9-BED3-505054503030}' /success:enable /failure:enable
+    auditpol.exe /set /subcategory:'{0CCE921C-69AE-11D9-BED3-505054503030}' /success:enable /failure:enable
+}
+Read-Host 'Press Enter to close this administrator window' | Out-Null
+"@
+    $encoded = [Convert]::ToBase64String([Text.Encoding]::Unicode.GetBytes($elevated))
+    try {
+        Start-Process -FilePath (Get-Process -Id $PID).Path -Verb RunAs -Wait -ArgumentList @('-NoLogo', '-NoProfile', '-ExecutionPolicy', 'Bypass', '-EncodedCommand', $encoded)
+        if ($doGroup) {
+            Write-Host 'Sign out of Windows and back in so the new group membership applies to the agent.' -ForegroundColor Cyan
+        }
+    } catch {
+        Write-Host "The administrator step was cancelled or failed: $($_.Exception.Message)" -ForegroundColor Red
+    }
+} elseif (-not $canReadSecurity) {
+    Write-Host 'Skipped. USB monitoring still works; the agent log will keep reporting that the Security log is not readable.' -ForegroundColor Yellow
+}
 Read-Host 'Press Enter to close' | Out-Null
