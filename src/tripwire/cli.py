@@ -1,0 +1,293 @@
+"""Command-line entry point for TripWire OS."""
+
+from __future__ import annotations
+
+import argparse
+import json
+import logging
+from logging.handlers import RotatingFileHandler
+import platform
+import sys
+import time
+from datetime import datetime, timezone
+from pathlib import Path
+
+from . import __version__
+from .config import ConfigError, AppConfig, default_config_path, default_state_dir, load_config, save_config
+from .hardening.profile import inspect_host
+from .models import TripWireEvent
+from .monitors.factory import create_monitors
+from .core.engine import TripWireEngine
+from .storage.vault import VaultStorage
+
+
+def _add_config_argument(parser: argparse.ArgumentParser, *, root: bool = False) -> None:
+    parser.add_argument("--config", default=None if root else argparse.SUPPRESS,
+                        help="Configuration JSON path (defaults to the per-user TripWire config).")
+
+
+def build_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(prog="tripwire", description="TripWire OS intrusion detection and physical hardening suite.")
+    parser.add_argument("--version", action="version", version=f"TripWire OS {__version__}")
+    _add_config_argument(parser, root=True)
+    subparsers = parser.add_subparsers(dest="command", required=True)
+
+    init = subparsers.add_parser("init", help="Create a safe-default configuration.")
+    _add_config_argument(init)
+    init.add_argument("--force", action="store_true", help="Replace an existing config (a backup is written first).")
+
+    agent = subparsers.add_parser("agent", help="Run the foreground background-agent process.")
+    _add_config_argument(agent)
+    agent.add_argument("--once", action="store_true", help="Poll once and exit.")
+    agent.add_argument("--dry-run", action="store_true", help="Print detected events only; do not capture or write evidence.")
+    agent.add_argument("--state-dir", default=None, help=argparse.SUPPRESS)
+
+    status = subparsers.add_parser("status", help="Show config, vault, and host status.")
+    _add_config_argument(status)
+    status.add_argument("--json", action="store_true", help="Print machine-readable JSON.")
+
+    protection = subparsers.add_parser("protection-check", help="Run read-only OS/device encryption and boot-protection checks.")
+    _add_config_argument(protection)
+    protection.add_argument("--json", action="store_true", help="Print machine-readable JSON.")
+
+    vault = subparsers.add_parser("vault", help="Check or initialize the configured external vault.")
+    _add_config_argument(vault)
+    vault_sub = vault.add_subparsers(dest="vault_command", required=True)
+    check = vault_sub.add_parser("check", help="Verify volume identity, space, and optionally write access.")
+    check.add_argument("--write-test", action="store_true", help="Create, flush, and remove a temporary test file.")
+    init_vault = vault_sub.add_parser("init", help="Create the TripWire_Vault folder layout.")
+
+    test_event = subparsers.add_parser("test-event", help="Create a synthetic event (dry-run unless explicitly requested).")
+    _add_config_argument(test_event)
+    test_event.add_argument("event_type", help="Event type such as LOGIN_FAILED or USB_STORAGE_CONNECTED.")
+    test_event.add_argument("--dry-run", action="store_true", help="Print only (the default).")
+    test_event.add_argument("--write-evidence", action="store_true", help="Explicitly write the synthetic event to configured storage.")
+
+    gui = subparsers.add_parser("gui", help="Open the TripWire OS desktop companion.")
+    _add_config_argument(gui)
+    return parser
+
+
+def _load_for_args(args: argparse.Namespace) -> tuple[AppConfig, Path]:
+    config_path = Path(args.config).expanduser() if getattr(args, "config", None) else default_config_path()
+    config = load_config(config_path)
+    config.validate()
+    return config, config_path
+
+
+def _logger(persistent: bool = True) -> logging.Logger:
+    logger = logging.getLogger("tripwire.agent")
+    logger.setLevel(logging.INFO)
+    if logger.handlers:
+        return logger
+    formatter = logging.Formatter("%(asctime)s %(levelname)s %(message)s")
+    stream = logging.StreamHandler()
+    stream.setFormatter(formatter)
+    logger.addHandler(stream)
+    if not persistent:
+        return logger
+    state = default_state_dir()
+    state.mkdir(parents=True, exist_ok=True)
+    if sys.platform != "win32":
+        try:
+            state.chmod(0o700)
+        except OSError:
+            pass
+    try:
+        file_handler = RotatingFileHandler(state / "agent.log", maxBytes=1_000_000, backupCount=3, encoding="utf-8")
+        file_handler.setFormatter(formatter)
+        logger.addHandler(file_handler)
+    except OSError:
+        logger.warning("Could not open the local agent log; console logging remains enabled.")
+    return logger
+
+
+def _close_monitors(monitors: list, logger: logging.Logger) -> None:
+    for monitor in monitors:
+        try:
+            monitor.close()
+        except Exception as exc:
+            logger.debug("Monitor close failed: %s", exc)
+
+
+def _run_agent(args: argparse.Namespace, config: AppConfig) -> int:
+    state_dir = Path(args.state_dir).expanduser() if args.state_dir else default_state_dir()
+    state_dir.mkdir(parents=True, exist_ok=True)
+    storage = VaultStorage(config.storage, state_dir=state_dir)
+    monitors = create_monitors(config, state_dir=state_dir)
+    logger = _logger(persistent=not args.dry_run)
+    engine = TripWireEngine(config, monitors, storage, dry_run=args.dry_run, logger=logger)
+    if args.once:
+        try:
+            events, errors = engine.poll_once()
+            engine.flush_pending()
+            if args.dry_run:
+                for event in events:
+                    print(json.dumps(event.to_record(), ensure_ascii=False, default=str))
+            for error in errors:
+                print(f"Monitor warning: {error}", file=sys.stderr)
+            if not monitors:
+                print(f"No event monitors are enabled/supported on {platform.system()}.", file=sys.stderr)
+            return 1 if errors else 0
+        finally:
+            _close_monitors(monitors, logger)
+    if not monitors:
+        logger.warning("No event monitors are enabled/supported on %s; agent will remain idle.", platform.system())
+    try:
+        if args.dry_run:
+            logger.info("TripWire dry-run started; event records are printed only and no evidence is written.")
+            while True:
+                events, errors = engine.poll_once()
+                for event in events:
+                    print(json.dumps(event.to_record(), ensure_ascii=False, default=str), flush=True)
+                for error in errors:
+                    print(f"Monitor warning: {error}", file=sys.stderr, flush=True)
+                time.sleep(config.agent.poll_interval_seconds)
+        else:
+            engine.run_forever()
+    except KeyboardInterrupt:
+        logger.info("Interrupted by user.")
+    finally:
+        if args.dry_run:
+            _close_monitors(monitors, logger)
+    return 0
+
+
+def _status(config: AppConfig, config_path: Path, as_json: bool) -> int:
+    storage = VaultStorage(config.storage)
+    vault_status = storage.status()
+    host = inspect_host()
+    payload = {
+        "version": __version__,
+        "config_path": str(config_path),
+        "camera_enabled": config.camera.enabled,
+        "capture_on": config.camera.capture_on,
+        "vault": {
+            "available": vault_status.available,
+            "mount_path": vault_status.mount_path,
+            "vault_path": vault_status.vault_path,
+            "label": vault_status.label,
+            "uuid": vault_status.uuid,
+            "free_mb": vault_status.free_mb,
+            "reason": vault_status.reason,
+        },
+        "host_protection": host.to_dict(),
+    }
+    if as_json:
+        print(json.dumps(payload, indent=2, ensure_ascii=False, default=str))
+    else:
+        print(f"TripWire OS {__version__}")
+        print(f"Config: {config_path}")
+        print(f"Camera capture: {'enabled' if config.camera.enabled else 'disabled (safe default)'}")
+        print(f"Vault: {'READY' if vault_status.available else 'NOT READY'} — {vault_status.reason}")
+        if vault_status.vault_path:
+            print(f"Vault path: {vault_status.vault_path}")
+        print("\n" + host.summary())
+    return 0
+
+
+def _run_protection_check(as_json: bool) -> int:
+    profile = inspect_host()
+    print(json.dumps(profile.to_dict(), indent=2, ensure_ascii=False, default=str) if as_json else profile.summary())
+    return 0
+
+
+def _run_vault(args: argparse.Namespace, config: AppConfig) -> int:
+    storage = VaultStorage(config.storage)
+    if args.vault_command == "init":
+        status = storage.initialize()
+        if status.available:
+            print(f"Vault initialized: {status.vault_path}")
+            return 0
+        print(f"Vault not initialized: {status.reason}", file=sys.stderr)
+        return 2
+    status = storage.status()
+    print(f"External vault: {'READY' if status.available else 'NOT READY'}")
+    print(f"Reason: {status.reason}")
+    if status.vault_path:
+        print(f"Path: {status.vault_path}")
+    if status.free_mb is not None:
+        print(f"Free space: {status.free_mb:.1f} MB")
+    if not status.available:
+        return 2
+    if args.write_test:
+        ok, message = storage.test_write()
+        print(f"Write test: {'PASS' if ok else 'FAIL'} — {message}")
+        return 0 if ok else 2
+    return 0
+
+
+def _run_test_event(args: argparse.Namespace, config: AppConfig) -> int:
+    if args.dry_run and args.write_evidence:
+        print("Choose either --dry-run or --write-evidence, not both.", file=sys.stderr)
+        return 2
+    dry_run = not args.write_evidence
+    event = TripWireEvent(
+        event_type=args.event_type.upper(),
+        timestamp=datetime.now(timezone.utc),
+        source="tripwire test-event command",
+        details={"synthetic": True, "note": "This is a test record, not an OS audit event."},
+    )
+    if dry_run:
+        event.camera_status = "dry_run"
+        print(json.dumps(event.to_record(), indent=2, ensure_ascii=False, default=str))
+        return 0
+    if config.camera.enabled and event.event_type in {item.upper() for item in config.camera.capture_on}:
+        try:
+            answer = input("Camera capture is enabled for this event. Type CAPTURE TEST to permit camera use (or press Enter to skip): ")
+        except EOFError:
+            answer = ""
+        if answer != "CAPTURE TEST":
+            config.camera.enabled = False
+    engine = TripWireEngine(config, [], VaultStorage(config.storage))
+    processed = engine.process_event(event)
+    print(json.dumps(processed.to_record(), indent=2, ensure_ascii=False, default=str))
+    return 0
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = build_parser()
+    args = parser.parse_args(argv)
+    try:
+        if args.command == "init":
+            path = Path(args.config).expanduser() if args.config else default_config_path()
+            if path.exists() and not args.force:
+                print(f"Config already exists: {path} (use --force to replace)", file=sys.stderr)
+                return 2
+            if path.exists() and args.force:
+                backup = path.with_suffix(path.suffix + ".bak")
+                backup.write_bytes(path.read_bytes())
+                print(f"Existing config backed up to: {backup}")
+            saved = save_config(AppConfig(), path)
+            print(f"Created safe-default config: {saved}")
+            print("Camera capture is disabled by default. Configure a verified external vault before enabling it.")
+            return 0
+
+        config, config_path = _load_for_args(args)
+        if args.command == "agent":
+            return _run_agent(args, config)
+        if args.command == "status":
+            return _status(config, config_path, args.json)
+        if args.command == "protection-check":
+            return _run_protection_check(args.json)
+        if args.command == "vault":
+            return _run_vault(args, config)
+        if args.command == "test-event":
+            return _run_test_event(args, config)
+        if args.command == "gui":
+            try:
+                from .ui.app import run_app
+            except ModuleNotFoundError as exc:
+                if exc.name == "tkinter":
+                    raise RuntimeError("Tkinter is not installed for this Python. Install the OS Tk package (for example python3-tk), then retry.") from exc
+                raise
+            run_app(config_path)
+            return 0
+        parser.error("Unknown command")
+    except ConfigError as exc:
+        print(f"Configuration error: {exc}", file=sys.stderr)
+        return 2
+    except (OSError, RuntimeError, ValueError) as exc:
+        print(f"TripWire error: {exc}", file=sys.stderr)
+        return 2
+    return 0

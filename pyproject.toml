@@ -1,0 +1,31 @@
+[build-system]
+requires = ["setuptools>=68", "wheel"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "tripwire-os"
+version = "0.1.0"
+description = "A modular laptop intrusion detection and physical hardening suite."
+readme = "README.md"
+requires-python = ">=3.10"
+license = { text = "MIT" }
+authors = [{ name = "TripWire OS contributors" }]
+dependencies = []
+
+[project.optional-dependencies]
+camera = ["opencv-python>=4.8"]
+preview = ["Pillow>=10"]
+dev = ["pytest>=7"]
+
+[project.scripts]
+tripwire = "tripwire.cli:main"
+
+[tool.setuptools]
+package-dir = {"" = "src"}
+include-package-data = true
+
+[tool.setuptools.packages.find]
+where = ["src"]
+
+[tool.setuptools.package-data]
+tripwire = ["scripts/*.ps1"]

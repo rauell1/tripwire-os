@@ -1,0 +1,32 @@
+{
+  "version": 1,
+  "agent": {
+    "poll_interval_seconds": 5,
+    "capture_cooldown_seconds": 60,
+    "event_log_cooldown_seconds": 10,
+    "correlation_window_seconds": 600,
+    "off_hours_start": "22:00",
+    "off_hours_end": "06:00"
+  },
+  "camera": {
+    "enabled": false,
+    "device_index": 0,
+    "capture_on": ["LOGIN_FAILED"],
+    "allow_capture_without_external_storage": false
+  },
+  "storage": {
+    "mount_path": null,
+    "vault_name": "TripWire_Vault",
+    "expected_label": null,
+    "expected_uuid": null,
+    "minimum_free_mb": 100,
+    "allow_unverified_mount": false
+  },
+  "monitors": {
+    "windows_security": true,
+    "windows_usb_storage": true,
+    "linux_auth_log": true,
+    "linux_usb_storage": true,
+    "linux_external_mounts": true
+  }
+}
