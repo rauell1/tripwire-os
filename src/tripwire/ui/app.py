@@ -1343,11 +1343,14 @@ class TripWireApp:
         self._agent_button_anchor = ttk.Frame(button_row)
         self._agent_button_anchor.pack(side="left")
         if os.name == "nt":
-            self.task_install_button = ttk.Button(self._agent_button_anchor, text="Auto-start at sign-in...", command=self._install_task)
-            self.task_install_button.pack(side="left", padx=self.px(4))
-            self.task_verify_button = ttk.Button(self._agent_button_anchor, text="Verify auto-start", command=self._verify_task)
+            # Auto-start has its own line so the rows still fit with larger text on small screens.
+            task_row = ttk.Frame(agent_box)
+            task_row.pack(anchor="w", fill="x", pady=(self.px(8), 0))
+            self.task_install_button = ttk.Button(task_row, text="Auto-start at sign-in...", command=self._install_task)
+            self.task_install_button.pack(side="left", padx=(0, self.px(4)))
+            self.task_verify_button = ttk.Button(task_row, text="Verify auto-start", command=self._verify_task)
             self.task_verify_button.pack(side="left", padx=self.px(4))
-            self.task_remove_button = ttk.Button(self._agent_button_anchor, text="Remove auto-start...", command=self._remove_task)
+            self.task_remove_button = ttk.Button(task_row, text="Remove auto-start...", command=self._remove_task)
             self.task_remove_button.pack(side="left", padx=self.px(4))
         ttk.Button(button_row, text="Open agent log", command=self._open_agent_log).pack(side="left", padx=self.px(4))
         if os.name != "nt":
@@ -1609,10 +1612,11 @@ class TripWireApp:
         self.candidate_var = tk.StringVar(value="")
         picker_row = ttk.Frame(quick_box)
         picker_row.pack(fill="x")
-        self.candidate_combo = ttk.Combobox(picker_row, textvariable=self.candidate_var, state="readonly", width=56)
+        # The button is packed first so it keeps its size; the list stretches to fill the rest.
+        ttk.Button(picker_row, text="Rescan drives", command=self._scan_candidates).pack(side="right", padx=(self.px(8), 0))
+        self.candidate_combo = ttk.Combobox(picker_row, textvariable=self.candidate_var, state="readonly", width=30)
         self.candidate_combo.pack(side="left", fill="x", expand=True)
         self.candidate_combo.bind("<<ComboboxSelected>>", self._select_candidate)
-        ttk.Button(picker_row, text="Rescan drives", command=self._scan_candidates).pack(side="left", padx=(self.px(8), 0))
         quick_actions = ttk.Frame(quick_box)
         quick_actions.pack(anchor="w", pady=(self.px(10), 0))
         ttk.Button(quick_actions, text="Use Selected Drive & Set Up Vault", style="Accent.TButton",
@@ -1786,12 +1790,16 @@ class TripWireApp:
         row = ttk.Frame(next_box)
         row.pack(fill="x", pady=(self.px(10), 0))
         ttk.Button(row, text="Refresh checks", command=self._refresh_protection).pack(side="left")
-        self.relaunch_admin_button = ttk.Button(row, text="Relaunch as Administrator", command=self._relaunch_as_admin)
-        self.bitlocker_button = ttk.Button(row, text="Guided BitLocker Setup...", style="Accent.TButton", command=self._start_bitlocker)
-        if os.name == "nt":
-            self.relaunch_admin_button.pack(side="left", padx=(self.px(8), 0))
-            self.bitlocker_button.pack(side="left", padx=self.px(8))
         ttk.Button(row, text="Manual BIOS / UEFI Checklist", command=self._show_boot_checklist).pack(side="left", padx=self.px(8))
+        # Windows-only actions get their own line so the rows still fit with larger text on small screens.
+        windows_row = ttk.Frame(next_box)
+        if os.name == "nt":
+            windows_row.pack(fill="x", pady=(self.px(8), 0))
+        self.relaunch_admin_button = ttk.Button(windows_row, text="Relaunch as Administrator", command=self._relaunch_as_admin)
+        self.bitlocker_button = ttk.Button(windows_row, text="Guided BitLocker Setup...", style="Accent.TButton", command=self._start_bitlocker)
+        if os.name == "nt":
+            self.relaunch_admin_button.pack(side="left")
+            self.bitlocker_button.pack(side="left", padx=self.px(8))
 
         report_box, _ = self._section(tab, "Full read-only hardware report", expand=True, pady=(0, 0))
         self.protection_report = self._text_widget(report_box, height=10, mono=True)
@@ -1818,8 +1826,10 @@ class TripWireApp:
         self.install_update_button = ttk.Button(action_row, text="Download & install verified update", style="Accent.TButton",
                                                 command=self._install_update, state="disabled")
         self.install_update_button.pack(side="left", padx=self.px(8))
-        ttk.Button(action_row, text="Releases Hub", command=lambda: webbrowser.open(PAGES_URL)).pack(side="right")
-        ttk.Button(action_row, text="GitHub Releases", command=lambda: webbrowser.open(RELEASES_PAGE_URL)).pack(side="right", padx=(0, self.px(8)))
+        links_row = ttk.Frame(action_box)
+        links_row.pack(fill="x", pady=(self.px(8), 0))
+        ttk.Button(links_row, text="Releases Hub", command=lambda: webbrowser.open(PAGES_URL)).pack(side="left")
+        ttk.Button(links_row, text="GitHub Releases", command=lambda: webbrowser.open(RELEASES_PAGE_URL)).pack(side="left", padx=self.px(8))
         self.update_status_var = tk.StringVar(value="TripWire checks GitHub for a new release shortly after it starts.")
         ttk.Label(action_box, textvariable=self.update_status_var, wraplength=self.px(820), justify="left").pack(anchor="w", pady=(self.px(10), 0))
 

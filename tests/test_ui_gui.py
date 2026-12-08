@@ -39,7 +39,7 @@ class DesktopAppWindowTests(unittest.TestCase):
         self.app_module = app_module
         self.temp = tempfile.TemporaryDirectory()
         base = Path(self.temp.name)
-        env = {"HOME": str(base), "XDG_STATE_HOME": str(base / "state"), "XDG_CONFIG_HOME": str(base / "config"),
+        env = {"HOME": str(base), "USERPROFILE": str(base), "XDG_STATE_HOME": str(base / "state"), "XDG_CONFIG_HOME": str(base / "config"),
                "LOCALAPPDATA": str(base / "local"), "APPDATA": str(base / "roaming")}
         patches = [
             mock.patch.dict(os.environ, env),
