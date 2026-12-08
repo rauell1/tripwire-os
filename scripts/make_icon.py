@@ -49,7 +49,16 @@ def main() -> None:
     ASSETS.mkdir(parents=True, exist_ok=True)
     largest = draw(256)
     largest.save(ASSETS / "tripwire-256.png", optimize=True)
-    largest.save(ASSETS / "tripwire.ico", sizes=[(s, s) for s in ICO_SIZES])
+    # Each size is drawn on its own so small sizes stay crisp, and stored as a
+    # bitmap: some parts of Windows (Explorer, Search, older shell code) only
+    # read uncompressed icon frames reliably below 256 pixels.
+    frames = [draw(size) for size in ICO_SIZES]
+    frames[-1].save(
+        ASSETS / "tripwire.ico",
+        sizes=[(size, size) for size in ICO_SIZES],
+        append_images=frames[:-1],
+        bitmap_format="bmp",
+    )
     print(f"Wrote {ASSETS / 'tripwire.ico'} and {ASSETS / 'tripwire-256.png'}")
 
 

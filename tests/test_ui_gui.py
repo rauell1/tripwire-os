@@ -107,6 +107,10 @@ class DesktopAppWindowTests(unittest.TestCase):
     def test_theme_switch_rebuilds_and_is_saved(self) -> None:
         from tripwire.ui.theme import DARK, LIGHT, UI_SETTINGS_NAME
 
+        # With no saved choice the app opens in light mode.
+        self.assertFalse((self.app.state_dir / UI_SETTINGS_NAME).exists())
+        self.assertIs(self.app.p, LIGHT)
+        self.assertEqual(self.app.theme_link_var.get(), "Theme: Light")
         self.app._show_page("evidence")
         self.app._set_theme("dark")
         self.pump(timeout=0.3)
@@ -153,6 +157,33 @@ class DesktopAppWindowTests(unittest.TestCase):
         on_windows = os.name == "nt"
         self.assertEqual(hasattr(self.app, "task_install_button"), on_windows)
         self.assertEqual(bool(self.app.bitlocker_button.winfo_manager()), on_windows)
+
+    def test_windows_app_section_and_start_menu_button(self) -> None:
+        self.assertFalse(hasattr(self.app, "shortcut_button"))  # tests never run as the frozen exe
+        with mock.patch.object(self.app_module.TripWireApp, "_is_windows_exe", staticmethod(lambda: True)):
+            self.app._rebuild_ui()
+        self.pump(timeout=0.3)
+        app = self.app
+        self.assertEqual(app.shortcut_button.cget("text"), "Add to Start menu")
+        self.assertEqual(app.shortcut_status_var.get(), "Not in the Start menu yet")
+        shortcut = Path(os.environ["APPDATA"]) / "Microsoft" / "Windows" / "Start Menu" / "Programs" / "TripWire OS.lnk"
+        shortcut.parent.mkdir(parents=True)
+        shortcut.write_bytes(b"lnk")
+        with mock.patch.object(self.app_module.messagebox, "showinfo") as shown:
+            app._on_shortcut_done(True, "Added")
+        shown.assert_called_once()
+        self.assertEqual(app.shortcut_button.cget("text"), "Update Start menu shortcut")
+        self.assertEqual(app.shortcut_status_var.get(), "In the Start menu")
+        # The section's buttons fit at the minimum window size.
+        width, height = self.root.minsize()
+        self.root.geometry(f"{width}x{height}")
+        app._show_page("updates")
+        self.pump(timeout=0.3)
+        stack_right = app.page_stack.winfo_rootx() + app.page_stack.winfo_width()
+        for button in self._mapped_buttons(app._pages["updates"]):
+            with self.subTest(button=button.cget("text")):
+                self.assertGreaterEqual(button.winfo_width() + 2, button.winfo_reqwidth())
+                self.assertLessEqual(button.winfo_rootx() + button.winfo_width(), stack_right + 1)
 
     def test_page_shortcuts_are_bound(self) -> None:
         modifier = "Command" if sys.platform == "darwin" else "Control"

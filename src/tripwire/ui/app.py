@@ -324,6 +324,28 @@ def enable_dpi_awareness() -> None:
         pass
 
 
+APP_USER_MODEL_ID = "TripWireOS.DesktopApp"
+
+
+def set_app_user_model_id() -> None:
+    """Give a pip-installed app its own taskbar identity on Windows.
+
+    Only needed when running from Python (pip install): without it Windows
+    groups the window under pythonw.exe and shows Python's icon and name. The
+    standalone exe already has its own identity (its path and embedded icon),
+    which its Start menu shortcut and pinned taskbar icons share, so it is
+    left alone there. It must run before the first window is created.
+    """
+    if sys.platform != "win32" or getattr(sys, "frozen", False):
+        return
+    try:
+        import ctypes
+
+        ctypes.windll.shell32.SetCurrentProcessExplicitAppUserModelID(APP_USER_MODEL_ID)
+    except (AttributeError, OSError):
+        pass
+
+
 def _asset_path(name: str) -> Path | None:
     if getattr(sys, "frozen", False) and hasattr(sys, "_MEIPASS"):
         bundled = Path(getattr(sys, "_MEIPASS")) / "tripwire" / "assets" / name
@@ -1009,7 +1031,7 @@ class TripWireApp:
         self._rebuild_ui()
 
     def _cycle_theme(self) -> None:
-        current = self.ui_settings.get("theme", "system")
+        current = self.ui_settings.get("theme", "light")
         index = THEME_CHOICES.index(current) if current in THEME_CHOICES else 0
         self._set_theme(THEME_CHOICES[(index + 1) % len(THEME_CHOICES)])
 
@@ -1664,11 +1686,68 @@ class TripWireApp:
         self.update_status_var = tk.StringVar(value="TripWire checks GitHub for a new release shortly after it starts.")
         ttk.Label(action_box, textvariable=self.update_status_var, wraplength=self.px(820), justify="left").pack(anchor="w", pady=(self.px(10), 0))
 
+        if self._is_windows_exe():
+            self._build_windows_app_section(tab)
+
         notes_box, _ = self._section(tab, "Release notes and SHA-256 manifest", expand=True, pady=(0, 0))
         self.update_details = self._text_widget(notes_box, height=12, mono=True)
         self.update_details.pack(fill="both", expand=True)
         self._set_text(self.update_details, "Release notes and checksums appear here after TripWire checks GitHub for updates.",
                        muted=True, color=self.p.text_subtle)
+
+    @staticmethod
+    def _is_windows_exe() -> bool:
+        return os.name == "nt" and is_frozen_executable()
+
+    def _build_windows_app_section(self, tab: tk.Misc) -> None:
+        box, _ = self._section(tab, "This app on Windows",
+                               "A Start menu shortcut lets you find TripWire OS by name in Windows Search.")
+        self.app_path_var = tk.StringVar(value=f"Running from: {Path(sys.executable).resolve()}")
+        ttk.Label(box, textvariable=self.app_path_var, style="Sub.TLabel", wraplength=self.px(820),
+                  justify="left").pack(anchor="w", pady=(0, self.px(8)))
+        row = ttk.Frame(box)
+        row.pack(fill="x")
+        self.shortcut_button = ttk.Button(row, command=self._add_start_menu_shortcut)
+        self.shortcut_button.pack(side="left")
+        ttk.Button(row, text="Show in folder", command=self._show_app_in_folder).pack(side="left", padx=self.px(8))
+        self.shortcut_status_var = tk.StringVar(value="")
+        ttk.Label(row, textvariable=self.shortcut_status_var, style="Sub.TLabel").pack(side="left", padx=self.px(8))
+        self._refresh_shortcut_status()
+
+    def _refresh_shortcut_status(self) -> None:
+        from ..core.shortcut import start_menu_shortcut_path
+
+        shortcut = start_menu_shortcut_path()
+        exists = bool(shortcut and shortcut.exists())
+        self.shortcut_button.configure(text="Update Start menu shortcut" if exists else "Add to Start menu")
+        self.shortcut_status_var.set("In the Start menu" if exists else "Not in the Start menu yet")
+
+    def _add_start_menu_shortcut(self) -> None:
+        from ..core.shortcut import create_start_menu_shortcut
+
+        self.shortcut_button.configure(state="disabled")
+
+        def worker() -> None:
+            ok, message = create_start_menu_shortcut(Path(sys.executable).resolve())
+            self.root.after(0, lambda: self._on_shortcut_done(ok, message))
+
+        threading.Thread(target=worker, daemon=True).start()
+
+    def _on_shortcut_done(self, ok: bool, message: str) -> None:
+        if not self.root.winfo_exists():
+            return
+        self.shortcut_button.configure(state="normal")
+        self._refresh_shortcut_status()
+        if ok:
+            messagebox.showinfo("Start menu", message, parent=self.root)
+        else:
+            messagebox.showerror("Start menu", message, parent=self.root)
+
+    def _show_app_in_folder(self) -> None:
+        try:
+            subprocess.Popen(["explorer.exe", f"/select,{Path(sys.executable).resolve()}"])
+        except OSError as exc:
+            messagebox.showerror("Show in folder", str(exc), parent=self.root)
 
     def _set_update_details(self, text: str) -> None:
         self._set_text(self.update_details, text)
@@ -2713,6 +2792,7 @@ class TripWireApp:
 def run_app(config_path: str | Path | None = None) -> None:
     """Start the desktop companion."""
     enable_dpi_awareness()
+    set_app_user_model_id()
     try:
         root = tk.Tk()
     except tk.TclError as exc:

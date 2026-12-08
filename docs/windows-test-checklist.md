@@ -11,11 +11,13 @@ Use a standard (non-administrator) account unless a step says otherwise. Tick ea
 - [ ] Run `gh attestation verify .\TripWireOS-<tag>-windows-x64.exe --repo rauell1/tripwire-os` (needs the GitHub CLI). Expected: verification succeeds.
 - [ ] Launch the exe. Expected: the TripWire shield icon shows in the title bar, the taskbar and Alt+Tab.
 - [ ] On a display scaled to 125% or 150% (Settings, System, Display, Scale), text and icons look sharp, not blurry, and nothing is cut off.
+- [ ] In Explorer, the exe shows the shield icon at every view size (Details, Medium, Large and Extra large icons). Right-click it, **Properties**, **Details**: File description and Product name are **TripWire OS**, and Product version matches the tag.
+- [ ] On **Updates**, the **This app on Windows** section shows where the exe runs from. Click **Add to Start menu**. Expected: a confirmation, the button changes to **Update Start menu shortcut**, and searching "TripWire OS" in the Start menu finds it with the shield icon. **Show in folder** opens Explorer with the exe selected.
 
 ## 2. Appearance and layout
 
-- [ ] With Windows set to dark mode (Settings, Personalization, Colors, Choose your mode), a fresh launch opens in dark. In light mode it opens in light.
-- [ ] Click **Theme** in the sidebar footer three times. Expected: System, Light, Dark in turn; the window redraws each time and the choice is kept after a restart.
+- [ ] A fresh launch (no `ui-settings.json` in the state folder) opens in light mode, even when Windows is set to dark mode.
+- [ ] Click **Theme** in the sidebar footer three times. Expected: Dark, System, Light in turn; the window redraws each time and the choice is kept after a restart. With **System** chosen, the app follows Windows (Settings, Personalization, Colors, Choose your mode).
 - [ ] Resize the window to its smallest size. On every page, no button is cut off, and Rules & Camera, Storage and Overview scroll with the mouse wheel.
 - [ ] Ctrl+1 to Ctrl+6 switch pages, F5 refreshes, and Ctrl+S on Rules & Camera saves.
 
@@ -49,6 +51,8 @@ Do this with the previous release installed, so there is something to update to.
 - [ ] Click **Download & install verified update**. Expected: download, SHA-256 verification and install steps all turn green, then the app restarts.
 - [ ] After the restart, the sidebar shows the new version and the agent is running again (it was restarted through the scheduled task). `Get-ScheduledTask TripWireAgent` shows it as Running.
 - [ ] No `.exe.old` backup is left next to the exe, and no `.part` file is left in `%LOCALAPPDATA%\TripWire\updates`.
+- [ ] Starting from a versioned file name (for example `TripWireOS-v1.4.0-windows-x64.exe`), the folder now holds only the new version's file (for example `TripWireOS-v1.5.0-windows-x64.exe`). `(Get-ScheduledTask TripWireAgent).Actions[0].Execute` points at the new file, and the Start menu shortcut opens the new version.
+- [ ] Rename the exe to something of your own (for example `TripWire.exe`), update again, and check that the name is kept.
 
 ## 7. Clean up
 

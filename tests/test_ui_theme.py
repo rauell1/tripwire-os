@@ -8,6 +8,7 @@ from dataclasses import fields
 from pathlib import Path
 
 from tripwire.ui.theme import (
+    THEME_CHOICES,
     DARK,
     LIGHT,
     UI_SETTINGS_NAME,
@@ -86,17 +87,22 @@ class UiSettingsTests(unittest.TestCase):
     def test_round_trip_and_defaults(self) -> None:
         with tempfile.TemporaryDirectory() as directory:
             state = Path(directory)
-            self.assertEqual(load_ui_settings(state), {"theme": "system"})
+            self.assertEqual(load_ui_settings(state), {"theme": "light"})
             save_ui_settings(state, {"theme": "dark"})
             self.assertEqual(load_ui_settings(state), {"theme": "dark"})
+            save_ui_settings(state, {"theme": "system"})
+            self.assertEqual(load_ui_settings(state), {"theme": "system"})
 
-    def test_broken_or_unknown_values_fall_back_to_system(self) -> None:
+    def test_light_comes_first(self) -> None:
+        self.assertEqual(THEME_CHOICES[0], "light")
+
+    def test_broken_or_unknown_values_fall_back_to_light(self) -> None:
         with tempfile.TemporaryDirectory() as directory:
             state = Path(directory)
             (state / UI_SETTINGS_NAME).write_text("{not json", encoding="utf-8")
-            self.assertEqual(load_ui_settings(state)["theme"], "system")
+            self.assertEqual(load_ui_settings(state)["theme"], "light")
             (state / UI_SETTINGS_NAME).write_text('{"theme": "purple"}', encoding="utf-8")
-            self.assertEqual(load_ui_settings(state)["theme"], "system")
+            self.assertEqual(load_ui_settings(state)["theme"], "light")
 
 
 if __name__ == "__main__":

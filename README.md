@@ -33,7 +33,7 @@ The background agent handles low-overhead event polling and structured evidence 
   - **Protection:** color-coded status cards (OS & Edition, Disk Encryption, TPM, Secure Boot), plain-English next-step guidance, one-click "Relaunch as Administrator" on Windows, guarded BitLocker setup, and manual BIOS/UEFI checklist.
   - **Updates:** check GitHub Releases directly from inside the app, view release notes and SHA-256 checksums, download and strictly verify assets against `SHA256SUMS.txt`, and install updates automatically.
 
-**Appearance and shortcuts:** the app follows your system's light or dark setting. Click **Theme** at the bottom of the sidebar to switch between System, Light and Dark; the choice is saved in `ui-settings.json` in the state folder. Ctrl+1 to Ctrl+6 (Cmd on macOS) switch pages, F5 or Ctrl+R refreshes the current page, and Ctrl+S saves Rules & Camera. On Windows the app is DPI aware, so it stays sharp on scaled displays.
+**Appearance and shortcuts:** the app opens in light mode. Click **Theme** at the bottom of the sidebar to switch between Light, Dark and System (follow your system setting); the choice is saved in `ui-settings.json` in the state folder. Ctrl+1 to Ctrl+6 (Cmd on macOS) switch pages, F5 or Ctrl+R refreshes the current page, and Ctrl+S saves Rules & Camera. On Windows the app is DPI aware, so it stays sharp on scaled displays.
 
 **Session boundary:** the bundled Windows task runs as the interactive user so session-bound camera permissions can work. It does not run before the first user sign-in, and an OS privacy switch, locked desktop, camera contention, or missing permission may prevent a frame. Windows Security events discovered from before agent startup are logged without misattributing a later camera frame. This suite does not install a privileged pre-logon service.
 
@@ -65,10 +65,10 @@ The monitor, storage, and event layers are pluggable. Additional detectors can i
 3. Verify the SHA-256 checksum in PowerShell:
 
 ```powershell
-Get-FileHash .\TripWireOS-v1.0.0-windows-x64.exe -Algorithm SHA256
+Get-FileHash .\TripWireOS-v1.5.0-windows-x64.exe -Algorithm SHA256
 ```
 
-4. Double-click `TripWireOS-v1.0.0-windows-x64.exe` to open the Desktop Companion App.
+4. Double-click the `.exe` to open the Desktop Companion App. On the **Updates** page, click **Add to Start menu** so you can open it later by searching for "TripWire OS". Updates keep the file name in step with the version.
 
 ### Option 2: Python package (Windows, Linux, macOS)
 

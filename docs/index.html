@@ -78,17 +78,15 @@
     </section>
 
     <section id="whats-new">
-      <h2>What's New in v1.4.0</h2>
+      <h2>What's New in v1.5.0</h2>
       <div class="card">
         <ul>
-          <li><strong>Dark mode:</strong> the app follows your system's light or dark setting, and you can switch between System, Light and Dark from the sidebar.</li>
-          <li><strong>A cleaner, consistent design:</strong> card-style sections on every page, sidebar icons, status colours that match their meaning, and a new shield icon for the app.</li>
-          <li><strong>Sharp on high-DPI screens:</strong> text no longer looks blurry on scaled Windows displays.</li>
-          <li><strong>Easier Evidence browsing:</strong> local times, risky rows tinted, a mark on rows with a saved photo, and a helpful message when the list is empty.</li>
-          <li><strong>Safer settings:</strong> Rules &amp; Camera checks each field as you type and shows when you have unsaved changes.</li>
-          <li><strong>Faster to get around:</strong> a Recent activity list on Overview and keyboard shortcuts (Ctrl+1 to Ctrl+6, F5, Ctrl+S).</li>
+          <li><strong>Find it by name:</strong> a new <em>Add to Start menu</em> button on the Updates page, so Windows Search shows TripWire OS with its shield icon.</li>
+          <li><strong>File names that match the version:</strong> after an update the exe takes the new version's name, and the sign-in task and Start menu shortcut follow it.</li>
+          <li><strong>Proper Windows details:</strong> Properties and Task Manager show TripWire OS and its version, and the icon shows correctly in Explorer and Search.</li>
+          <li><strong>Light mode by default:</strong> switch between Light, Dark and System from <em>Theme</em> in the sidebar.</li>
         </ul>
-        <p class="meta">v1.3.0 made the agent and monitors more reliable; see <a href="https://github.com/rauell1/tripwire-os/releases" target="_blank" rel="noopener">all releases</a> for details.</p>
+        <p class="meta">v1.4.0 redesigned the app with dark mode, sidebar icons, keyboard shortcuts and easier Evidence browsing; see <a href="https://github.com/rauell1/tripwire-os/releases" target="_blank" rel="noopener">all releases</a> for details.</p>
       </div>
     </section>
 
@@ -100,11 +98,11 @@
           <code>SHA256SUMS.txt</code> manifest and build provenance attestation.
         </p>
         <h3>1. Verify your download (Windows PowerShell)</h3>
-        <pre class="code-block">Get-FileHash .\TripWireOS-v1.4.0-windows-x64.exe -Algorithm SHA256</pre>
+        <pre class="code-block">Get-FileHash .\TripWireOS-v1.5.0-windows-x64.exe -Algorithm SHA256</pre>
         <p class="meta">Compare the output hash against the SHA-256 listed above or inside <code>SHA256SUMS.txt</code>.</p>
 
         <h3>2. Or install via Python</h3>
-        <pre class="code-block">python -m pip install tripwire_os-1.4.0-py3-none-any.whl
+        <pre class="code-block">python -m pip install tripwire_os-1.5.0-py3-none-any.whl
 tripwire init
 tripwire gui</pre>
 

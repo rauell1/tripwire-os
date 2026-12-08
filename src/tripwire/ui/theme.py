@@ -13,7 +13,7 @@ import sys
 from dataclasses import dataclass
 from pathlib import Path
 
-THEME_CHOICES: tuple[str, ...] = ("system", "light", "dark")
+THEME_CHOICES: tuple[str, ...] = ("light", "dark", "system")
 UI_SETTINGS_NAME = "ui-settings.json"
 
 
@@ -214,7 +214,7 @@ def resolve_palette(choice: str, prefers_dark: bool | None = None) -> Palette:
 
 def load_ui_settings(state_dir: Path) -> dict:
     """Read saved desktop app preferences; missing or broken files give defaults."""
-    settings = {"theme": "system"}
+    settings = {"theme": "light"}
     try:
         data = json.loads((Path(state_dir) / UI_SETTINGS_NAME).read_text(encoding="utf-8"))
     except (OSError, ValueError):
