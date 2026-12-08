@@ -177,6 +177,11 @@ class CliAgentTests(unittest.TestCase):
                 lock.release()
             self.assertEqual(code, 3)
             self.assertLess(time.monotonic() - started, 10)
+            # The refused run must not leave its log file open (Windows
+            # cannot delete an open file when the temp folder is cleaned).
+            for handler in logging.getLogger("tripwire.agent").handlers:
+                filename = getattr(handler, "baseFilename", "")
+                self.assertFalse(filename.startswith(str(state.resolve())), filename)
 
     def test_agent_runs_writes_heartbeat_and_stops_on_request(self):
         with tempfile.TemporaryDirectory() as directory:

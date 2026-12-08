@@ -172,15 +172,16 @@ def _run_agent(args: argparse.Namespace, config: AppConfig) -> int:
     # Only one evidence-writing agent per user: two agents would duplicate
     # events and photos and race on the vault logs and monitor cursors.
     lock = None
-    if not args.dry_run:
-        lock = agent_lock(state_dir)
-        # A short wait covers the desktop app's momentary lock probe.
-        if not lock.acquire(timeout=3.0):
-            message = "Another TripWire agent is already running for this user; not starting a second one."
-            logger.warning(message)
-            print(message, file=sys.stderr)
-            return 3
     try:
+        if not args.dry_run:
+            candidate = agent_lock(state_dir)
+            # A short wait covers the desktop app's momentary lock probe.
+            if not candidate.acquire(timeout=3.0):
+                message = "Another TripWire agent is already running for this user; not starting a second one."
+                logger.warning(message)
+                print(message, file=sys.stderr)
+                return 3
+            lock = candidate
         storage = VaultStorage(config.storage, state_dir=state_dir)
         monitors = create_monitors(config, state_dir=state_dir)
         engine = TripWireEngine(config, monitors, storage, dry_run=args.dry_run, logger=logger)
