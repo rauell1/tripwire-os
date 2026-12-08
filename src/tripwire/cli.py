@@ -165,7 +165,9 @@ def _status_writer(state_dir: Path, monitors: list) -> "Callable[[TripWireEngine
 def _run_agent(args: argparse.Namespace, config: AppConfig) -> int:
     state_dir = Path(args.state_dir).expanduser() if args.state_dir else default_state_dir()
     state_dir.mkdir(parents=True, exist_ok=True)
+    existing_handlers = list(logging.getLogger("tripwire.agent").handlers)
     logger = _logger(persistent=not args.dry_run, state_dir=state_dir)
+    added_handlers = [handler for handler in logger.handlers if handler not in existing_handlers]
 
     # Only one evidence-writing agent per user: two agents would duplicate
     # events and photos and race on the vault logs and monitor cursors.
@@ -230,6 +232,11 @@ def _run_agent(args: argparse.Namespace, config: AppConfig) -> int:
     finally:
         if lock is not None:
             lock.release()
+        # Close the log files this run opened so the state folder is not left
+        # locked (Windows cannot delete or rotate an open file).
+        for handler in added_handlers:
+            logger.removeHandler(handler)
+            handler.close()
 
 
 def _status(config: AppConfig, config_path: Path, as_json: bool) -> int:

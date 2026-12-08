@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import logging
 import tempfile
 import threading
 import time
@@ -199,6 +200,10 @@ class CliAgentTests(unittest.TestCase):
             self.assertFalse(read_agent_status(state)["running"])
             self.assertFalse(agent_is_running(state))
             self.assertFalse(stop_file(state).exists())
+            # The agent must close the log files it opened (Windows cannot delete open files).
+            open_logs = [h for h in logging.getLogger("tripwire.agent").handlers
+                         if str(getattr(h, "baseFilename", "")).startswith(str(state))]
+            self.assertEqual(open_logs, [])
 
 
 class VaultInterprocessLockTests(unittest.TestCase):
