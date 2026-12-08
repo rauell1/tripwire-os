@@ -49,8 +49,8 @@
         <div class="card feature-card">
           <h3>Background Agent + Desktop App</h3>
           <p>
-            Monitors Windows Security logon/unlock events (4625, 4624, 4800, 4801), Linux auth logs, and USB storage changes,
-            paired with a clean Tkinter control center.
+            Monitors Windows Security logon/unlock events (4625, 4624, 4800, 4801), Linux auth logs or the systemd journal,
+            and USB storage changes, paired with a clean Tkinter control center. One agent runs per user.
           </p>
         </div>
         <div class="card feature-card">
@@ -77,6 +77,20 @@
       </div>
     </section>
 
+    <section id="whats-new">
+      <h2>What's New in v1.3.0</h2>
+      <div class="card">
+        <ul>
+          <li><strong>One agent at a time:</strong> a second agent refuses to start, the desktop app detects and stops an agent started elsewhere, and the agent shuts down cleanly on request.</li>
+          <li><strong>Reliable Windows monitoring:</strong> a backlog of Security events is drained oldest first, duplicate unlock events are merged, and queries reuse one PowerShell session instead of starting a new one every poll.</li>
+          <li><strong>Easier setup:</strong> the auto-start installer can add you to Event Log Readers and turn on the logon audit policy, so the agent can read the Security log without running as administrator.</li>
+          <li><strong>Linux improvements:</strong> systemd journal support when no auth log file exists, no duplicate SSH failures, and clearer names for external drive events.</li>
+          <li><strong>Safer storage and updates:</strong> the vault picker no longer offers the system drive or saves a "(no label)" placeholder, every update redirect is checked, and a running agent restarts after an update.</li>
+          <li><strong>Smoother desktop app:</strong> refreshes and checks run in the background, so the window no longer freezes.</li>
+        </ul>
+      </div>
+    </section>
+
     <section id="verify">
       <h2>How to Install, Verify SHA-256, and Auto-Update</h2>
       <div class="card">
@@ -85,11 +99,11 @@
           <code>SHA256SUMS.txt</code> manifest and build provenance attestation.
         </p>
         <h3>1. Verify your download (Windows PowerShell)</h3>
-        <pre class="code-block">Get-FileHash .\TripWireOS-v1.0.0-windows-x64.exe -Algorithm SHA256</pre>
+        <pre class="code-block">Get-FileHash .\TripWireOS-v1.3.0-windows-x64.exe -Algorithm SHA256</pre>
         <p class="meta">Compare the output hash against the SHA-256 listed above or inside <code>SHA256SUMS.txt</code>.</p>
 
         <h3>2. Or install via Python</h3>
-        <pre class="code-block">python -m pip install tripwire_os-1.0.0-py3-none-any.whl
+        <pre class="code-block">python -m pip install tripwire_os-1.3.0-py3-none-any.whl
 tripwire init
 tripwire gui</pre>
 
