@@ -26,10 +26,11 @@ The background agent handles low-overhead event polling and structured evidence 
   - Rate-limited, opt-in webcam evidence capture via optional OpenCV. Failed events are always logged even when the camera is disabled, busy, covered, or unavailable.
   - Verified external vault layout (`TripWire_Vault/`) with JSONL, CSV, and per-event JSON records, plus a local metadata-only fallback queue when the external drive is disconnected.
 - **Desktop Companion App (`TripWire OS`):**
-  - **Overview:** start/stop the session agent, install/verify/remove the Windows run-at-sign-in scheduled task, inspect agent logs, toggle opt-in webcam capture, and run a test capture.
-  - **Evidence:** filter recent events by type or date (`YYYY-MM-DD`), inspect JSON metadata, preview captured images (with optional Pillow), and open the vault folder.
-  - **Storage:** scan candidate external drives, lock onto volume label/UUID/serial, run a write test, and initialize/verify `TripWire_Vault/`.
-  - **Protection:** run read-only OS/device/TPM/Secure Boot/BitLocker/FileVault/LUKS checks, view the manual UEFI/BIOS boot-protection checklist, and launch the guarded Windows BitLocker helper when all pre-flight checks pass.
+  - **Overview:** guided 4-step Quick Setup Checklist, color-coded status cards, session agent controls, Windows auto-start at sign-in task controls, and automatic startup update notifications.
+  - **Rules & Camera:** visual checkboxes for photo capture triggers (`LOGIN_FAILED`, `SESSION_UNLOCKED`, `LOGIN_SUCCEEDED`, `USB_STORAGE_CONNECTED`), webcam device index selector, off-hours schedule, photo cooldown, local fallback toggle, active monitor toggles, and one-click webcam testing.
+  - **Storage:** one-click "Use Selected Drive & Set Up Vault" workflow for detected USB/external drives, live vault status, write test, and auto-filled volume identity checks.
+  - **Evidence:** plain-English event names (`Wrong Password Attempt`, `USB Drive Connected`, `Screen Unlocked`), date/type filtering, "Send Test Alert" verification button, human-readable event summary with optional raw JSON toggle, and double-click photo preview.
+  - **Protection:** color-coded status cards (OS & Edition, Disk Encryption, TPM, Secure Boot), plain-English next-step guidance, one-click "Relaunch as Administrator" on Windows, guarded BitLocker setup, and manual BIOS/UEFI checklist.
   - **Updates:** check GitHub Releases directly from inside the app, view release notes and SHA-256 checksums, download and strictly verify assets against `SHA256SUMS.txt`, and install updates automatically.
 
 **Session boundary:** the bundled Windows task runs as the interactive user so session-bound camera permissions can work. It does not run before the first user sign-in, and an OS privacy switch, locked desktop, camera contention, or missing permission may prevent a frame. Windows Security events discovered from before agent startup are logged without misattributing a later camera frame. This suite does not install a privileged pre-logon service.

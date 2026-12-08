@@ -1,4 +1,4 @@
-"""Practical Tkinter control center for the TripWire agent, vault and hardening checks."""
+"""Practical Tkinter control center for the TripWire agent, vault, rules, hardening, and updates."""
 
 from __future__ import annotations
 
@@ -38,9 +38,205 @@ from ..models import TripWireEvent
 from ..storage.vault import VaultStorage
 from ..storage.volume import candidate_mounts
 
+EVENT_LABELS: dict[str, str] = {
+    "LOGIN_FAILED": "Wrong Password Attempt",
+    "EVENT_BURST_SUMMARY": "Repeated Wrong Passwords",
+    "LOGIN_SUCCEEDED": "Login Succeeded",
+    "SESSION_UNLOCKED": "Screen Unlocked",
+    "SESSION_LOCKED": "Screen Locked",
+    "USB_STORAGE_CONNECTED": "USB Drive Connected",
+    "USB_STORAGE_DISCONNECTED": "USB Drive Removed",
+    "EXTERNAL_MOUNT_ADDED": "External Drive Mounted",
+    "EXTERNAL_MOUNT_REMOVED": "External Drive Ejected",
+    "TEST_CAMERA_CAPTURE": "Webcam Test Photo",
+    "TEST_ALERT": "Test Alert",
+}
+
+RISK_LABELS: dict[str, str] = {
+    "off_hours": "Off-hours activity",
+    "success_after_recent_failure": "Login after wrong password",
+}
+
+CAMERA_STATUS_LABELS: dict[str, str] = {
+    "captured": "Photo saved",
+    "disabled": "Camera off",
+    "not_requested": "Not requested",
+    "not_configured_for_event": "Not enabled for this event",
+    "cooldown": "Skipped (cooldown active)",
+    "external_storage_unavailable": "Skipped (USB drive not ready)",
+    "historical_event_not_captured": "Past event (not photographed)",
+    "camera_dependency_missing": "OpenCV not installed",
+    "camera_unavailable": "Camera busy or blocked",
+    "camera_read_failed": "Camera returned no frame",
+    "not_applicable": "Not applicable",
+    "dry_run": "Dry run",
+}
+
+CAPTURE_TRIGGER_CHOICES: list[tuple[str, str]] = [
+    ("LOGIN_FAILED", "Wrong password attempt (LOGIN_FAILED)"),
+    ("SESSION_UNLOCKED", "Screen unlocked (SESSION_UNLOCKED)"),
+    ("LOGIN_SUCCEEDED", "Successful login (LOGIN_SUCCEEDED)"),
+    ("USB_STORAGE_CONNECTED", "New USB drive connected (USB_STORAGE_CONNECTED)"),
+]
+
+
+def friendly_event_name(event_type: str) -> str:
+    """Convert internal event codes into clear user-facing labels."""
+    key = str(event_type or "UNKNOWN").upper()
+    return EVENT_LABELS.get(key, key.replace("_", " ").title())
+
+
+def friendly_risk_flags(flags: list[str] | None) -> str:
+    """Format risk flags into plain English."""
+    if not flags:
+        return "None"
+    return ", ".join(RISK_LABELS.get(flag, flag.replace("_", " ")) for flag in flags)
+
+
+def friendly_camera_status(status: str | None) -> str:
+    """Format camera status codes into plain English."""
+    if not status:
+        return "-"
+    return CAMERA_STATUS_LABELS.get(status, status.replace("_", " "))
+
+
+def format_event_summary(record: dict[str, Any]) -> str:
+    """Build a scannable plain-English summary of an evidence record."""
+    event_type = str(record.get("event_type", "UNKNOWN"))
+    timestamp = str(record.get("timestamp", "")).replace("T", " ").replace("Z", " UTC")
+    username = record.get("username") or "Not reported"
+    source = record.get("source") or "Unknown source"
+    ip_info = record.get("ip_network_info") or "Local device"
+    risk = friendly_risk_flags(record.get("risk_flags"))
+    cam = friendly_camera_status(record.get("camera_status"))
+    file_path = record.get("file_path") or "No image saved"
+
+    lines = [
+        f"What happened:  {friendly_event_name(event_type)} ({event_type})",
+        f"When:           {timestamp}",
+        f"Account / User: {username}",
+        f"Where / Source: {ip_info} ({source})",
+        f"Risk flags:     {risk}",
+        f"Camera result:  {cam}",
+        f"Saved photo:    {file_path}",
+    ]
+    details = record.get("details")
+    if isinstance(details, dict):
+        if details.get("suppressed_count") is not None:
+            lines.append(f"Burst details:  {details.get('total_in_window_including_first_record')} attempts in {details.get('window_seconds')}s")
+        if details.get("synthetic"):
+            lines.append("Note:           This is a test record created manually.")
+    return "\n".join(lines)
+
+
+def protection_card_states(profile: HostProtectionProfile) -> dict[str, tuple[str, str]]:
+    """Return {card_key: (label_text, tone)} where tone is ok, warn, bad, or neutral."""
+    if profile.os_name == "Windows":
+        edition_text = f"Windows {profile.windows_edition or 'Unknown'}"
+        edition_tone = "ok" if profile.bitlocker_supported else "warn"
+
+        state = (profile.bitlocker_state or "unknown").strip()
+        prot = (profile.bitlocker_protection or "unknown").strip()
+        if prot.casefold() == "on" or state.casefold() == "fullyencrypted":
+            enc_text, enc_tone = "Encrypted (BitLocker On)", "ok"
+        elif "access denied" in state.casefold() or (not profile.administrator and state.casefold().startswith("unknown")):
+            enc_text, enc_tone = "Needs Admin to Check", "warn"
+        elif state.casefold() == "fullydecrypted":
+            enc_text, enc_tone = "Not Encrypted", "bad"
+        elif state.casefold() == "encryptioninprogress":
+            pct = f" ({profile.encryption_percent}%)" if profile.encryption_percent is not None else ""
+            enc_text, enc_tone = f"Encrypting{pct}", "warn"
+        else:
+            enc_text, enc_tone = state or "Unknown", "neutral"
+
+        if profile.tpm_present is True and profile.tpm_ready is True:
+            tpm_text, tpm_tone = "Present & Ready", "ok"
+        elif not profile.administrator and profile.tpm_present is None:
+            tpm_text, tpm_tone = "Needs Admin to Check", "warn"
+        elif profile.tpm_present is False:
+            tpm_text, tpm_tone = "Not Detected", "warn"
+        else:
+            tpm_text, tpm_tone = "Not Ready / Unknown", "warn"
+
+        if profile.secure_boot is True:
+            sb_text, sb_tone = "Enabled", "ok"
+        elif profile.secure_boot is False:
+            sb_text, sb_tone = "Disabled", "bad"
+        else:
+            sb_text, sb_tone = "Needs Admin / Unknown", "neutral"
+
+        return {
+            "edition": (edition_text, edition_tone),
+            "encryption": (enc_text, enc_tone),
+            "tpm": (tpm_text, tpm_tone),
+            "secure_boot": (sb_text, sb_tone),
+        }
+
+    if profile.os_name == "Darwin":
+        fv = profile.filevault_state or "Unavailable"
+        fv_tone = "ok" if "on" in fv.casefold() else "warn"
+        return {
+            "edition": (f"macOS {profile.os_release}", "ok"),
+            "encryption": (fv, fv_tone),
+            "tpm": ("Apple Silicon / T2", "neutral"),
+            "secure_boot": ("Check Startup Security", "neutral"),
+        }
+
+    luks = profile.luks_observation or "Not determined"
+    luks_tone = "ok" if "luks backing device visible" in luks.casefold() else "warn"
+    tpm_text = "Present" if profile.tpm_present is True else "Not detected" if profile.tpm_present is False else "Unknown"
+    sb_text = "Enabled" if profile.secure_boot is True else "Disabled" if profile.secure_boot is False else "Unknown"
+    return {
+        "edition": (f"{profile.os_name} {profile.os_release}", "ok"),
+        "encryption": ("LUKS Detected" if luks_tone == "ok" else "Verify LUKS", luks_tone),
+        "tpm": (tpm_text, "ok" if profile.tpm_present is True else "neutral"),
+        "secure_boot": (sb_text, "ok" if profile.secure_boot is True else "warn" if profile.secure_boot is False else "neutral"),
+    }
+
+
+def protection_next_step_text(profile: HostProtectionProfile, can_enable_bitlocker: bool) -> str:
+    """Produce a short, actionable plain-English next step for the Protection tab."""
+    if profile.os_name == "Windows":
+        state = (profile.bitlocker_state or "").casefold()
+        prot = (profile.bitlocker_protection or "").casefold()
+        if prot == "on" or state == "fullyencrypted":
+            return (
+                "Good news: BitLocker is already protecting your Windows drive. Make sure your recovery key "
+                "is stored safely off this laptop, and review the manual BIOS/UEFI checklist below."
+            )
+        if not profile.administrator and ("access denied" in state or profile.tpm_ready is None):
+            return (
+                "Windows restricts BitLocker and TPM details from standard accounts. Click 'Relaunch as Administrator' "
+                "below to run a full read-only hardware check before deciding whether to enable BitLocker."
+            )
+        if can_enable_bitlocker:
+            return (
+                "This laptop passed all BitLocker pre-flight checks. Connect a separate USB drive for your recovery key, "
+                "then click 'Guided BitLocker Setup' to encrypt the system drive safely."
+            )
+        if profile.bitlocker_supported is False:
+            return (
+                "This Windows edition does not expose full BitLocker management commands. Check Windows Settings > "
+                "Privacy & security > Device encryption, and review the manual BIOS/UEFI boot checklist below."
+            )
+        return (
+            "BitLocker setup is paused until edition, TPM readiness, and drive encryption state all pass. "
+            "Review the details below and never clear or reset TPM as a shortcut."
+        )
+    if profile.os_name == "Darwin":
+        return "BitLocker is Windows-only. Verify FileVault is On in macOS System Settings > Privacy & Security, and keep your recovery key offline."
+    return "BitLocker is Windows-only. Verify LUKS full-disk encryption and review the manual UEFI/BIOS boot-protection checklist below."
+
 
 class TripWireApp:
     """Desktop UI. Camera use and encryption changes are always explicit actions."""
+
+    TONE_COLORS: dict[str, str] = {
+        "ok": "#15803d",
+        "warn": "#b45309",
+        "bad": "#b91c1c",
+        "neutral": "#102a43",
+    }
 
     def __init__(self, root: tk.Tk, config_path: str | Path | None = None) -> None:
         self.root = root
@@ -56,13 +252,15 @@ class TripWireApp:
         self._preview_image = None
         self._latest_update: UpdateCheckResult | None = None
         self._update_busy = False
+        self._candidate_items: list[dict[str, Any]] = []
 
-        self.root.title(f"TripWire OS · {__version__}")
-        self.root.geometry("1080x760")
-        self.root.minsize(880, 620)
+        self.root.title(f"TripWire OS v{__version__}")
+        self.root.geometry("1120x790")
+        self.root.minsize(920, 650)
         self._configure_style()
         self._build_shell()
         self._refresh_all()
+        self.root.after(2000, self._silent_update_check)
         self.root.after(5000, self._periodic_refresh)
         self.root.protocol("WM_DELETE_WINDOW", self._on_close)
 
@@ -72,134 +270,358 @@ class TripWireApp:
             style.theme_use("clam")
         except tk.TclError:
             pass
-        self.root.configure(bg="#f2f5f8")
-        style.configure("TFrame", background="#f2f5f8")
+        self.root.configure(bg="#f1f5f9")
+        style.configure("TFrame", background="#f1f5f9")
         style.configure("Card.TFrame", background="#ffffff", relief="solid", borderwidth=1)
-        style.configure("TLabel", background="#f2f5f8", foreground="#152536", font=("Segoe UI", 10))
-        style.configure("Title.TLabel", font=("Segoe UI", 21, "bold"), foreground="#102a43")
-        style.configure("Sub.TLabel", foreground="#536878", font=("Segoe UI", 10))
-        style.configure("CardTitle.TLabel", background="#ffffff", foreground="#1e4058", font=("Segoe UI", 10, "bold"))
-        style.configure("CardValue.TLabel", background="#ffffff", foreground="#102a43", font=("Segoe UI", 13, "bold"))
+        style.configure("TLabel", background="#f1f5f9", foreground="#0f172a", font=("Segoe UI", 10))
+        style.configure("Title.TLabel", font=("Segoe UI", 20, "bold"), foreground="#0f172a")
+        style.configure("Sub.TLabel", foreground="#475569", font=("Segoe UI", 9))
+        style.configure("CardTitle.TLabel", background="#ffffff", foreground="#475569", font=("Segoe UI", 8, "bold"))
+        style.configure("CardValue.TLabel", background="#ffffff", foreground="#0f172a", font=("Segoe UI", 12, "bold"))
+        style.configure("Banner.TLabel", background="#e0f2fe", foreground="#075985", font=("Segoe UI", 9, "bold"), padding=(10, 6))
         style.configure("TButton", padding=(10, 6), font=("Segoe UI", 9))
-        style.configure("Accent.TButton", background="#176b87", foreground="#ffffff", font=("Segoe UI", 9, "bold"))
-        style.map("Accent.TButton", background=[("active", "#0f526c")])
-        style.configure("Treeview", rowheight=26, font=("Segoe UI", 9), background="#ffffff", fieldbackground="#ffffff")
+        style.configure("Accent.TButton", background="#0284c7", foreground="#ffffff", font=("Segoe UI", 9, "bold"))
+        style.map("Accent.TButton", background=[("active", "#0369a1")])
+        style.configure("UpdatePill.TButton", background="#15803d", foreground="#ffffff", font=("Segoe UI", 9, "bold"))
+        style.map("UpdatePill.TButton", background=[("active", "#166534")])
+        style.configure("Treeview", rowheight=27, font=("Segoe UI", 9), background="#ffffff", fieldbackground="#ffffff")
         style.configure("Treeview.Heading", font=("Segoe UI", 9, "bold"))
-        style.configure("TNotebook", background="#f2f5f8", borderwidth=0)
+        style.configure("TNotebook", background="#f1f5f9", borderwidth=0)
         style.configure("TNotebook.Tab", padding=(16, 9), font=("Segoe UI", 9, "bold"))
-        style.configure("TLabelframe", background="#f2f5f8")
-        style.configure("TLabelframe.Label", background="#f2f5f8", font=("Segoe UI", 10, "bold"), foreground="#176b87")
+        style.configure("TLabelframe", background="#f1f5f9")
+        style.configure("TLabelframe.Label", background="#f1f5f9", font=("Segoe UI", 10, "bold"), foreground="#0369a1")
 
     def _build_shell(self) -> None:
-        header = ttk.Frame(self.root, padding=(24, 18, 24, 8))
+        header = ttk.Frame(self.root, padding=(22, 16, 22, 8))
         header.pack(fill="x")
         brand = ttk.Frame(header)
         brand.pack(side="left", fill="x", expand=True)
         ttk.Label(brand, text="TripWire OS", style="Title.TLabel").pack(anchor="w")
-        ttk.Label(brand, text="Laptop intrusion detection · evidence vault · physical hardening", style="Sub.TLabel").pack(anchor="w", pady=(2, 0))
-        self.top_status = tk.StringVar(value="Checking host and vault…")
-        ttk.Label(header, textvariable=self.top_status, font=("Segoe UI", 9, "bold"), foreground="#176b87").pack(side="right", padx=(10, 0))
+        ttk.Label(
+            brand,
+            text="Laptop intrusion detection, external evidence vault, and physical boot hardening",
+            style="Sub.TLabel",
+        ).pack(anchor="w", pady=(2, 0))
+
+        right_header = ttk.Frame(header)
+        right_header.pack(side="right", anchor="e")
+        self.update_banner_button = ttk.Button(
+            right_header,
+            text="Update available",
+            style="UpdatePill.TButton",
+            command=lambda: self.notebook.select(self.updates_tab),
+        )
+        self.top_status = tk.StringVar(value="Checking laptop and USB vault...")
+        ttk.Label(right_header, textvariable=self.top_status, font=("Segoe UI", 9, "bold"), foreground="#0369a1").pack(side="right", padx=(10, 0))
 
         self.notebook = ttk.Notebook(self.root)
-        self.notebook.pack(fill="both", expand=True, padx=20, pady=(8, 18))
-        self.overview_tab = ttk.Frame(self.notebook, padding=18)
+        self.notebook.pack(fill="both", expand=True, padx=18, pady=(6, 16))
+        self.overview_tab = ttk.Frame(self.notebook, padding=16)
+        self.rules_tab = ttk.Frame(self.notebook, padding=16)
+        self.storage_tab = ttk.Frame(self.notebook, padding=16)
         self.evidence_tab = ttk.Frame(self.notebook, padding=14)
-        self.storage_tab = ttk.Frame(self.notebook, padding=18)
-        self.protection_tab = ttk.Frame(self.notebook, padding=18)
-        self.updates_tab = ttk.Frame(self.notebook, padding=18)
+        self.protection_tab = ttk.Frame(self.notebook, padding=16)
+        self.updates_tab = ttk.Frame(self.notebook, padding=16)
+
         self.notebook.add(self.overview_tab, text="Overview")
-        self.notebook.add(self.evidence_tab, text="Evidence")
+        self.notebook.add(self.rules_tab, text="Rules & Camera")
         self.notebook.add(self.storage_tab, text="Storage")
+        self.notebook.add(self.evidence_tab, text="Evidence")
         self.notebook.add(self.protection_tab, text="Protection")
         self.notebook.add(self.updates_tab, text="Updates")
+
         self._build_overview()
-        self._build_evidence()
+        self._build_rules()
         self._build_storage()
+        self._build_evidence()
         self._build_protection()
         self._build_updates()
 
     @staticmethod
-    def _card(parent: ttk.Frame, title: str, value_var: tk.StringVar) -> ttk.Frame:
-        card = ttk.Frame(parent, style="Card.TFrame", padding=16)
+    def _card(parent: ttk.Frame, title: str, value_var: tk.StringVar) -> tuple[ttk.Frame, ttk.Label]:
+        card = ttk.Frame(parent, style="Card.TFrame", padding=14)
         ttk.Label(card, text=title.upper(), style="CardTitle.TLabel").pack(anchor="w")
-        ttk.Label(card, textvariable=value_var, style="CardValue.TLabel", wraplength=260).pack(anchor="w", pady=(8, 3))
-        return card
+        value_label = ttk.Label(card, textvariable=value_var, style="CardValue.TLabel", wraplength=240)
+        value_label.pack(anchor="w", pady=(6, 2))
+        return card, value_label
 
     def _build_overview(self) -> None:
         cards = ttk.Frame(self.overview_tab)
-        cards.pack(fill="x", pady=(0, 14))
-        self.agent_card_var = tk.StringVar(value="Not running")
-        self.vault_card_var = tk.StringVar(value="Not configured")
-        self.camera_card_var = tk.StringVar(value="Off by default")
-        self._card(cards, "Agent", self.agent_card_var).pack(side="left", fill="both", expand=True, padx=(0, 10))
-        self._card(cards, "Evidence vault", self.vault_card_var).pack(side="left", fill="both", expand=True, padx=5)
-        self._card(cards, "Camera", self.camera_card_var).pack(side="left", fill="both", expand=True, padx=(10, 0))
+        cards.pack(fill="x", pady=(0, 12))
+        self.agent_card_var = tk.StringVar(value="Stopped")
+        self.vault_card_var = tk.StringVar(value="Not set up")
+        self.camera_card_var = tk.StringVar(value="Off (safe default)")
+        self.protection_card_var = tk.StringVar(value="Checking...")
 
-        agent_box = ttk.LabelFrame(self.overview_tab, text="Monitoring agent", padding=14)
-        agent_box.pack(fill="x", pady=(0, 12))
-        self.agent_status_var = tk.StringVar(value="Agent process is stopped.")
-        ttk.Label(agent_box, textvariable=self.agent_status_var, wraplength=900).pack(anchor="w", pady=(0, 10))
+        c1, self.agent_card_lbl = self._card(cards, "Monitoring Agent", self.agent_card_var)
+        c2, self.vault_card_lbl = self._card(cards, "USB Evidence Vault", self.vault_card_var)
+        c3, self.camera_card_lbl = self._card(cards, "Face Capture", self.camera_card_var)
+        c4, self.protection_card_lbl = self._card(cards, "Disk Protection", self.protection_card_var)
+        c1.pack(side="left", fill="both", expand=True, padx=(0, 8))
+        c2.pack(side="left", fill="both", expand=True, padx=4)
+        c3.pack(side="left", fill="both", expand=True, padx=4)
+        c4.pack(side="left", fill="both", expand=True, padx=(8, 0))
+
+        checklist = ttk.LabelFrame(self.overview_tab, text="Quick Setup Checklist (start here)", padding=14)
+        checklist.pack(fill="x", pady=(0, 12))
+        self._step_badges: dict[str, ttk.Label] = {}
+        self._step_texts: dict[str, tk.StringVar] = {}
+        steps = [
+            ("vault", "1. Connect a USB drive and set up TripWire_Vault", "Open Storage", lambda: self.notebook.select(self.storage_tab)),
+            ("camera", "2. Turn on face capture for wrong password attempts", "Open Rules & Camera", lambda: self.notebook.select(self.rules_tab)),
+            ("agent", "3. Start the background monitoring agent", "Start Agent", self._start_agent),
+            ("protection", "4. Check disk encryption (BitLocker / FileVault / LUKS)", "Open Protection", lambda: self.notebook.select(self.protection_tab)),
+        ]
+        for row_idx, (key, default_text, btn_label, callback) in enumerate(steps):
+            badge = ttk.Label(checklist, text="TODO", width=7, anchor="center", font=("Segoe UI", 8, "bold"))
+            badge.grid(row=row_idx, column=0, sticky="w", padx=(0, 10), pady=4)
+            text_var = tk.StringVar(value=default_text)
+            ttk.Label(checklist, textvariable=text_var, wraplength=720).grid(row=row_idx, column=1, sticky="w", pady=4)
+            ttk.Button(checklist, text=btn_label, command=callback).grid(row=row_idx, column=2, sticky="e", padx=(10, 0), pady=4)
+            self._step_badges[key] = badge
+            self._step_texts[key] = text_var
+        checklist.columnconfigure(1, weight=1)
+
+        agent_box = ttk.LabelFrame(self.overview_tab, text="Background Monitoring Controls", padding=14)
+        agent_box.pack(fill="both", expand=True)
+        self.agent_status_var = tk.StringVar(value="Agent is stopped.")
+        ttk.Label(agent_box, textvariable=self.agent_status_var, wraplength=960).pack(anchor="w", pady=(0, 10))
         button_row = ttk.Frame(agent_box)
         button_row.pack(anchor="w")
         self.start_button = ttk.Button(button_row, text="Start agent", style="Accent.TButton", command=self._start_agent)
         self.start_button.pack(side="left", padx=(0, 8))
         self.stop_button = ttk.Button(button_row, text="Stop agent", command=self._stop_agent, state="disabled")
-        self.stop_button.pack(side="left", padx=8)
-        self.task_install_button = ttk.Button(button_row, text="Run at sign-in…", command=self._install_task)
-        self.task_install_button.pack(side="left", padx=8)
-        self.task_verify_button = ttk.Button(button_row, text="Verify task", command=self._verify_task)
-        self.task_verify_button.pack(side="left", padx=8)
-        self.task_remove_button = ttk.Button(button_row, text="Remove task…", command=self._remove_task)
-        self.task_remove_button.pack(side="left", padx=8)
-        self.agent_log_var = tk.StringVar(value="Agent output/health will appear here after startup.")
-        ttk.Label(agent_box, textvariable=self.agent_log_var, style="Sub.TLabel", wraplength=920, justify="left").pack(anchor="w", pady=(10, 4))
-        ttk.Button(agent_box, text="Open agent log", command=self._open_agent_log).pack(anchor="w")
+        self.stop_button.pack(side="left", padx=6)
+        self.task_install_button = ttk.Button(button_row, text="Auto-start at sign-in...", command=self._install_task)
+        self.task_install_button.pack(side="left", padx=6)
+        self.task_verify_button = ttk.Button(button_row, text="Verify auto-start", command=self._verify_task)
+        self.task_verify_button.pack(side="left", padx=6)
+        self.task_remove_button = ttk.Button(button_row, text="Remove auto-start...", command=self._remove_task)
+        self.task_remove_button.pack(side="left", padx=6)
+        ttk.Button(button_row, text="Open agent log", command=self._open_agent_log).pack(side="left", padx=6)
         if os.name != "nt":
             for button in (self.task_install_button, self.task_verify_button, self.task_remove_button):
                 button.configure(state="disabled")
 
-        privacy = ttk.LabelFrame(self.overview_tab, text="Camera privacy & capture", padding=14)
-        privacy.pack(fill="x", pady=(0, 12))
-        self.camera_enabled_var = tk.BooleanVar(value=self.config.camera.enabled)
-        ttk.Checkbutton(privacy, text="Enable opt-in webcam capture for configured event types", variable=self.camera_enabled_var,
-                       command=self._save_camera_setting).pack(anchor="w")
-        ttk.Label(privacy, text="Camera is off by default. Capture requires OpenCV, OS permission, a user session, and a verified external vault (unless local fallback is explicitly enabled). Historical events discovered before the agent starts are logged but not photographed later; this user-session agent does not cover pre-logon startup.",
-                  wraplength=940, style="Sub.TLabel").pack(anchor="w", pady=(5, 10))
-        ttk.Button(privacy, text="Test webcam (writes one test image)", command=self._test_camera).pack(anchor="w")
-
-        bottom = ttk.Frame(self.overview_tab)
-        bottom.pack(fill="both", expand=True)
-        notes = ttk.LabelFrame(bottom, text="Coverage and health", padding=14)
-        notes.pack(fill="both", expand=True)
+        self.agent_log_var = tk.StringVar(value="Recent agent status messages will appear here once started.")
+        ttk.Label(agent_box, textvariable=self.agent_log_var, style="Sub.TLabel", wraplength=980, justify="left").pack(anchor="w", pady=(10, 6))
         self.coverage_var = tk.StringVar(value="")
-        ttk.Label(notes, textvariable=self.coverage_var, justify="left", wraplength=950).pack(anchor="w")
-        ttk.Label(notes, text="TripWire is a local-first detector, not a guarantee of clean access. Missing OS audit permissions or disabled auditing can leave gaps.",
-                  foreground="#8a4b08", wraplength=950).pack(anchor="w", pady=(12, 0))
+        ttk.Label(agent_box, textvariable=self.coverage_var, style="Sub.TLabel", wraplength=980, justify="left").pack(anchor="w", pady=(4, 0))
+
+    def _build_rules(self) -> None:
+        intro = ttk.Label(
+            self.rules_tab,
+            text="Control when TripWire takes a webcam photo, which events it monitors, and how often it alerts. Webcam capture stays off until you explicitly turn it on.",
+            style="Sub.TLabel",
+            wraplength=980,
+        )
+        intro.pack(anchor="w", pady=(0, 12))
+
+        cam_box = ttk.LabelFrame(self.rules_tab, text="Webcam Capture Rules", padding=14)
+        cam_box.pack(fill="x", pady=(0, 12))
+        self.camera_enabled_var = tk.BooleanVar(value=self.config.camera.enabled)
+        ttk.Checkbutton(
+            cam_box,
+            text="Enable webcam photo capture when selected events occur",
+            variable=self.camera_enabled_var,
+        ).pack(anchor="w")
+
+        triggers_frame = ttk.Frame(cam_box)
+        triggers_frame.pack(fill="x", pady=(10, 6))
+        ttk.Label(triggers_frame, text="Take a photo on:", font=("Segoe UI", 9, "bold")).pack(anchor="w", pady=(0, 4))
+        configured_triggers = {item.upper() for item in self.config.camera.capture_on}
+        self.trigger_vars: dict[str, tk.BooleanVar] = {}
+        for event_code, label in CAPTURE_TRIGGER_CHOICES:
+            var = tk.BooleanVar(value=event_code in configured_triggers)
+            self.trigger_vars[event_code] = var
+            ttk.Checkbutton(triggers_frame, text=label, variable=var).pack(anchor="w", padx=(14, 0), pady=1)
+
+        cam_opts = ttk.Frame(cam_box)
+        cam_opts.pack(fill="x", pady=(8, 4))
+        ttk.Label(cam_opts, text="Webcam device index:").pack(side="left")
+        self.camera_index_var = tk.StringVar(value=str(self.config.camera.device_index))
+        ttk.Spinbox(cam_opts, from_=0, to=10, textvariable=self.camera_index_var, width=5).pack(side="left", padx=(8, 12))
+        ttk.Label(cam_opts, text="(Use 0 for default webcam; try 1 if 0 is an IR camera)", style="Sub.TLabel").pack(side="left")
+
+        self.local_fallback_var = tk.BooleanVar(value=self.config.camera.allow_capture_without_external_storage)
+        ttk.Checkbutton(
+            cam_box,
+            text="Allow saving photos locally on this laptop if the external USB drive is unplugged",
+            variable=self.local_fallback_var,
+        ).pack(anchor="w", pady=(6, 8))
+
+        ttk.Button(cam_box, text="Test webcam now (saves one test photo)", command=self._test_camera).pack(anchor="w")
+
+        timing_box = ttk.LabelFrame(self.rules_tab, text="Timing, Quiet Hours, and Monitors", padding=14)
+        timing_box.pack(fill="x", pady=(0, 12))
+
+        self.off_start_var = tk.StringVar(value=self.config.agent.off_hours_start)
+        self.off_end_var = tk.StringVar(value=self.config.agent.off_hours_end)
+        self.capture_cooldown_var = tk.StringVar(value=str(self.config.agent.capture_cooldown_seconds))
+        self.poll_interval_var = tk.StringVar(value=str(self.config.agent.poll_interval_seconds))
+        self.burst_window_var = tk.StringVar(value=str(self.config.agent.event_log_cooldown_seconds))
+
+        ttk.Label(timing_box, text="Off-hours alert window (24h HH:MM):").grid(row=0, column=0, sticky="w", pady=4)
+        hours_row = ttk.Frame(timing_box)
+        hours_row.grid(row=0, column=1, sticky="w", padx=(10, 0), pady=4)
+        ttk.Entry(hours_row, textvariable=self.off_start_var, width=8).pack(side="left")
+        ttk.Label(hours_row, text=" to ").pack(side="left")
+        ttk.Entry(hours_row, textvariable=self.off_end_var, width=8).pack(side="left")
+        ttk.Label(hours_row, text="  (Flags logins during these hours)", style="Sub.TLabel").pack(side="left")
+
+        ttk.Label(timing_box, text="Wait between photos (seconds):").grid(row=1, column=0, sticky="w", pady=4)
+        ttk.Entry(timing_box, textvariable=self.capture_cooldown_var, width=10).grid(row=1, column=1, sticky="w", padx=(10, 0), pady=4)
+
+        ttk.Label(timing_box, text="Check interval (seconds):").grid(row=2, column=0, sticky="w", pady=4)
+        ttk.Entry(timing_box, textvariable=self.poll_interval_var, width=10).grid(row=2, column=1, sticky="w", padx=(10, 0), pady=4)
+
+        ttk.Label(timing_box, text="Group repeated wrong passwords (seconds):").grid(row=3, column=0, sticky="w", pady=4)
+        burst_row = ttk.Frame(timing_box)
+        burst_row.grid(row=3, column=1, sticky="w", padx=(10, 0), pady=4)
+        ttk.Entry(burst_row, textvariable=self.burst_window_var, width=10).pack(side="left")
+        ttk.Label(burst_row, text="  (Set to 0 to log every single attempt separately)", style="Sub.TLabel").pack(side="left")
+
+        self.mon_win_sec_var = tk.BooleanVar(value=self.config.monitors.windows_security)
+        self.mon_win_usb_var = tk.BooleanVar(value=self.config.monitors.windows_usb_storage)
+        self.mon_lin_auth_var = tk.BooleanVar(value=self.config.monitors.linux_auth_log)
+        self.mon_lin_usb_var = tk.BooleanVar(value=self.config.monitors.linux_usb_storage)
+        self.mon_lin_mnt_var = tk.BooleanVar(value=self.config.monitors.linux_external_mounts)
+
+        mon_row = ttk.Frame(timing_box)
+        mon_row.grid(row=4, column=0, columnspan=2, sticky="w", pady=(8, 0))
+        ttk.Label(mon_row, text="Active monitors:", font=("Segoe UI", 9, "bold")).pack(side="left", padx=(0, 10))
+        if platform.system() == "Windows":
+            ttk.Checkbutton(mon_row, text="Windows login & unlock events", variable=self.mon_win_sec_var).pack(side="left", padx=(0, 12))
+            ttk.Checkbutton(mon_row, text="USB storage connections", variable=self.mon_win_usb_var).pack(side="left")
+        elif platform.system() == "Linux":
+            ttk.Checkbutton(mon_row, text="Linux auth logs", variable=self.mon_lin_auth_var).pack(side="left", padx=(0, 12))
+            ttk.Checkbutton(mon_row, text="USB storage devices", variable=self.mon_lin_usb_var).pack(side="left", padx=(0, 12))
+            ttk.Checkbutton(mon_row, text="External mounts", variable=self.mon_lin_mnt_var).pack(side="left")
+        else:
+            ttk.Checkbutton(mon_row, text="External drive mounts", variable=self.mon_lin_mnt_var).pack(side="left")
+
+        save_row = ttk.Frame(self.rules_tab)
+        save_row.pack(fill="x", pady=(4, 0))
+        ttk.Button(save_row, text="Save Rules & Camera Settings", style="Accent.TButton", command=self._save_rules_settings).pack(side="left")
+        self.rules_status_var = tk.StringVar(value="")
+        ttk.Label(save_row, textvariable=self.rules_status_var, style="Sub.TLabel").pack(side="left", padx=(12, 0))
+
+    def _build_storage(self) -> None:
+        intro = ttk.Label(
+            self.storage_tab,
+            text="Plug in a USB flash drive or external SSD, choose it below, and click 'Use Selected Drive & Set Up Vault'. TripWire locks onto that drive's identity so evidence is never silently written to the wrong disk.",
+            style="Sub.TLabel",
+            wraplength=980,
+        )
+        intro.pack(anchor="w", pady=(0, 12))
+
+        quick_box = ttk.LabelFrame(self.storage_tab, text="1. Quick External Drive Setup (Recommended)", padding=14)
+        quick_box.pack(fill="x", pady=(0, 12))
+        self.candidate_var = tk.StringVar(value="")
+        picker_row = ttk.Frame(quick_box)
+        picker_row.pack(fill="x")
+        self.candidate_combo = ttk.Combobox(picker_row, textvariable=self.candidate_var, state="readonly", width=72)
+        self.candidate_combo.pack(side="left", fill="x", expand=True)
+        self.candidate_combo.bind("<<ComboboxSelected>>", self._select_candidate)
+        ttk.Button(picker_row, text="Rescan drives", command=self._scan_candidates).pack(side="left", padx=(8, 0))
+
+        quick_actions = ttk.Frame(quick_box)
+        quick_actions.pack(anchor="w", pady=(10, 0))
+        ttk.Button(
+            quick_actions,
+            text="Use Selected Drive & Set Up Vault",
+            style="Accent.TButton",
+            command=self._quick_setup_storage,
+        ).pack(side="left")
+        ttk.Button(quick_actions, text="Open Vault Folder", command=self._open_vault).pack(side="left", padx=8)
+        ttk.Button(quick_actions, text="Run Write Test", command=self._test_storage).pack(side="left", padx=4)
+
+        status_box = ttk.LabelFrame(self.storage_tab, text="2. Current Vault Status", padding=14)
+        status_box.pack(fill="x", pady=(0, 12))
+        self.storage_status_var = tk.StringVar(value="Not checked yet.")
+        self.storage_status_label = ttk.Label(status_box, textvariable=self.storage_status_var, wraplength=960, justify="left")
+        self.storage_status_label.pack(anchor="w")
+
+        form = ttk.LabelFrame(self.storage_tab, text="3. Advanced Volume Identity (Auto-filled)", padding=14)
+        form.pack(fill="both", expand=True)
+        self.mount_path_var = tk.StringVar(value=self.config.storage.mount_path or "")
+        self.label_var = tk.StringVar(value=self.config.storage.expected_label or "")
+        self.uuid_var = tk.StringVar(value=self.config.storage.expected_uuid or "")
+        self.unverified_var = tk.BooleanVar(value=self.config.storage.allow_unverified_mount)
+
+        ttk.Label(form, text="Drive root (e.g. E:\\)").grid(row=0, column=0, sticky="w", padx=(0, 8), pady=4)
+        ttk.Entry(form, textvariable=self.mount_path_var, width=62).grid(row=0, column=1, sticky="ew", pady=4)
+        ttk.Button(form, text="Browse...", command=self._browse_mount).grid(row=0, column=2, padx=(8, 0), pady=4)
+
+        ttk.Label(form, text="Volume label").grid(row=1, column=0, sticky="w", padx=(0, 8), pady=4)
+        ttk.Entry(form, textvariable=self.label_var, width=40).grid(row=1, column=1, sticky="w", pady=4)
+
+        ttk.Label(form, text="Volume UUID / serial").grid(row=2, column=0, sticky="w", padx=(0, 8), pady=4)
+        ttk.Entry(form, textvariable=self.uuid_var, width=40).grid(row=2, column=1, sticky="w", pady=4)
+
+        ttk.Checkbutton(
+            form,
+            text="Allow an unverified mounted drive (only if your USB has no label or serial)",
+            variable=self.unverified_var,
+        ).grid(row=3, column=1, sticky="w", pady=(4, 8))
+        form.columnconfigure(1, weight=1)
+
+        adv_buttons = ttk.Frame(form)
+        adv_buttons.grid(row=4, column=1, sticky="w", pady=(4, 0))
+        ttk.Button(adv_buttons, text="Save manual settings", command=self._save_storage_settings).pack(side="left")
+        ttk.Button(adv_buttons, text="Create / verify vault folders", command=self._initialize_vault).pack(side="left", padx=8)
+        self._scan_candidates()
 
     def _build_evidence(self) -> None:
         filter_row = ttk.Frame(self.evidence_tab)
         filter_row.pack(fill="x", pady=(0, 10))
-        ttk.Label(filter_row, text="Event type").pack(side="left")
-        self.event_filter_var = tk.StringVar(value="All")
-        self.event_filter = ttk.Combobox(filter_row, textvariable=self.event_filter_var, state="readonly", width=25,
-                                         values=["All", "LOGIN_FAILED", "EVENT_BURST_SUMMARY", "LOGIN_SUCCEEDED", "SESSION_UNLOCKED", "SESSION_LOCKED", "USB_STORAGE_CONNECTED", "USB_STORAGE_DISCONNECTED"])
-        self.event_filter.pack(side="left", padx=(8, 18))
+        ttk.Label(filter_row, text="Filter:").pack(side="left")
+        self.event_filter_var = tk.StringVar(value="All Events")
+        self._filter_map: dict[str, str] = {"All Events": "ALL"}
+        for code in (
+            "LOGIN_FAILED",
+            "EVENT_BURST_SUMMARY",
+            "LOGIN_SUCCEEDED",
+            "SESSION_UNLOCKED",
+            "SESSION_LOCKED",
+            "USB_STORAGE_CONNECTED",
+            "USB_STORAGE_DISCONNECTED",
+            "TEST_CAMERA_CAPTURE",
+            "TEST_ALERT",
+        ):
+            self._filter_map[friendly_event_name(code)] = code
+        self.event_filter = ttk.Combobox(
+            filter_row,
+            textvariable=self.event_filter_var,
+            state="readonly",
+            width=26,
+            values=list(self._filter_map.keys()),
+        )
+        self.event_filter.pack(side="left", padx=(6, 14))
         self.event_filter.bind("<<ComboboxSelected>>", lambda _event: self._refresh_events())
-        ttk.Label(filter_row, text="Date (YYYY-MM-DD)").pack(side="left")
+
+        ttk.Label(filter_row, text="Date (YYYY-MM-DD):").pack(side="left")
         self.date_filter_var = tk.StringVar(value="")
-        date_entry = ttk.Entry(filter_row, textvariable=self.date_filter_var, width=16)
-        date_entry.pack(side="left", padx=8)
+        date_entry = ttk.Entry(filter_row, textvariable=self.date_filter_var, width=13)
+        date_entry.pack(side="left", padx=6)
         date_entry.bind("<Return>", lambda _event: self._refresh_events())
-        ttk.Button(filter_row, text="Filter", command=self._refresh_events).pack(side="left", padx=4)
-        ttk.Button(filter_row, text="Clear", command=self._clear_filters).pack(side="left", padx=4)
+        ttk.Button(filter_row, text="Apply", command=self._refresh_events).pack(side="left", padx=3)
+        ttk.Button(filter_row, text="Clear", command=self._clear_filters).pack(side="left", padx=3)
         ttk.Button(filter_row, text="Open vault folder", command=self._open_vault).pack(side="right")
+        ttk.Button(filter_row, text="Send Test Alert", command=self._send_test_alert).pack(side="right", padx=(0, 8))
 
         table_frame = ttk.Frame(self.evidence_tab)
         table_frame.pack(fill="both", expand=True)
         columns = ("timestamp", "event_type", "username", "camera", "risk")
-        self.events_tree = ttk.Treeview(table_frame, columns=columns, show="headings", selectmode="browse", height=13)
-        headings = {"timestamp": "Timestamp (UTC)", "event_type": "Event", "username": "User", "camera": "Camera", "risk": "Risk flags"}
-        widths = {"timestamp": 190, "event_type": 190, "username": 130, "camera": 150, "risk": 240}
+        self.events_tree = ttk.Treeview(table_frame, columns=columns, show="headings", selectmode="browse", height=12)
+        headings = {
+            "timestamp": "Time (UTC)",
+            "event_type": "What Happened",
+            "username": "Account",
+            "camera": "Camera",
+            "risk": "Risk Flags",
+        }
+        widths = {"timestamp": 175, "event_type": 215, "username": 120, "camera": 165, "risk": 220}
         for column in columns:
             self.events_tree.heading(column, text=headings[column])
             self.events_tree.column(column, width=widths[column], stretch=column in {"risk", "event_type"})
@@ -209,95 +631,103 @@ class TripWireApp:
         scroll.pack(side="right", fill="y")
         self.events_tree.bind("<<TreeviewSelect>>", self._on_select_event)
 
-        details_frame = ttk.LabelFrame(self.evidence_tab, text="Selected event & evidence", padding=10)
+        details_frame = ttk.LabelFrame(self.evidence_tab, text="Selected Event Details", padding=10)
         details_frame.pack(fill="x", pady=(10, 0))
         content = ttk.Frame(details_frame)
         content.pack(fill="x")
-        self.event_detail = tk.Text(content, height=7, wrap="word", state="disabled", font=("Consolas", 9), relief="flat", bg="#ffffff")
+        self.event_detail = tk.Text(
+            content,
+            height=8,
+            wrap="word",
+            state="disabled",
+            font=("Segoe UI", 9),
+            relief="flat",
+            bg="#ffffff",
+        )
         self.event_detail.pack(side="left", fill="both", expand=True, padx=(0, 12))
-        self.preview_label = ttk.Label(content, text="Select an event with a capture to preview it.", width=30, anchor="center", relief="solid")
+        self.preview_label = ttk.Label(
+            content,
+            text="Select an event with a photo\nto preview it here.\n(Double-click to open)",
+            width=32,
+            anchor="center",
+            justify="center",
+            relief="solid",
+        )
         self.preview_label.pack(side="right", fill="y", ipadx=8, ipady=8)
+        self.preview_label.bind("<Double-Button-1>", lambda _event: self._open_selected_capture())
+
         detail_buttons = ttk.Frame(details_frame)
         detail_buttons.pack(fill="x", pady=(8, 0))
-        ttk.Button(detail_buttons, text="Open selected image", command=self._open_selected_capture).pack(side="left")
+        ttk.Button(detail_buttons, text="Open selected photo", command=self._open_selected_capture).pack(side="left")
         ttk.Button(detail_buttons, text="Refresh", command=self._refresh_events).pack(side="left", padx=8)
-        self.event_count_var = tk.StringVar(value="No events loaded")
+        self.show_raw_json_var = tk.BooleanVar(value=False)
+        ttk.Checkbutton(
+            detail_buttons,
+            text="Show raw JSON",
+            variable=self.show_raw_json_var,
+            command=self._on_select_event,
+        ).pack(side="left", padx=8)
+        self.event_count_var = tk.StringVar(value="No events yet. Click 'Send Test Alert' to see how alerts appear.")
         ttk.Label(detail_buttons, textvariable=self.event_count_var, style="Sub.TLabel").pack(side="right")
 
-    def _build_storage(self) -> None:
-        intro = ttk.Label(self.storage_tab, text="Choose a mounted external volume root, not the TripWire_Vault subfolder. Identity checks prevent silent writes to an unplugged or wrong disk. Evidence files are not encrypted by TripWire; use an encrypted volume for sensitive images/logs.",
-                          style="Sub.TLabel", wraplength=940)
-        intro.pack(anchor="w", pady=(0, 14))
-        form = ttk.LabelFrame(self.storage_tab, text="External volume", padding=14)
-        form.pack(fill="x")
-        self.mount_path_var = tk.StringVar(value=self.config.storage.mount_path or "")
-        self.label_var = tk.StringVar(value=self.config.storage.expected_label or "")
-        self.uuid_var = tk.StringVar(value=self.config.storage.expected_uuid or "")
-        self.unverified_var = tk.BooleanVar(value=self.config.storage.allow_unverified_mount)
-        ttk.Label(form, text="Mount root").grid(row=0, column=0, sticky="w", padx=(0, 8), pady=5)
-        ttk.Entry(form, textvariable=self.mount_path_var, width=68).grid(row=0, column=1, sticky="ew", pady=5)
-        ttk.Button(form, text="Browse…", command=self._browse_mount).grid(row=0, column=2, padx=(8, 0), pady=5)
-        ttk.Label(form, text="Expected volume label").grid(row=1, column=0, sticky="w", padx=(0, 8), pady=5)
-        ttk.Entry(form, textvariable=self.label_var, width=40).grid(row=1, column=1, sticky="w", pady=5)
-        ttk.Label(form, text="Expected volume UUID/serial").grid(row=2, column=0, sticky="w", padx=(0, 8), pady=5)
-        ttk.Entry(form, textvariable=self.uuid_var, width=40).grid(row=2, column=1, sticky="w", pady=5)
-        ttk.Checkbutton(form, text="Allow an unverified mounted volume (advanced; identity check is bypassed)", variable=self.unverified_var).grid(row=3, column=1, sticky="w", pady=(5, 8))
-        form.columnconfigure(1, weight=1)
-
-        detected = ttk.LabelFrame(self.storage_tab, text="Detected candidate volumes", padding=14)
-        detected.pack(fill="x", pady=(12, 0))
-        self.candidate_var = tk.StringVar(value="")
-        self.candidate_combo = ttk.Combobox(detected, textvariable=self.candidate_var, state="readonly", width=86)
-        self.candidate_combo.pack(side="left", fill="x", expand=True)
-        self.candidate_combo.bind("<<ComboboxSelected>>", self._select_candidate)
-        ttk.Button(detected, text="Rescan", command=self._scan_candidates).pack(side="left", padx=(8, 0))
-
-        status_box = ttk.LabelFrame(self.storage_tab, text="Vault status", padding=14)
-        status_box.pack(fill="both", expand=True, pady=(12, 0))
-        self.storage_status_var = tk.StringVar(value="Not checked")
-        ttk.Label(status_box, textvariable=self.storage_status_var, wraplength=900, justify="left").pack(anchor="w")
-        row = ttk.Frame(status_box)
-        row.pack(anchor="w", pady=(14, 0))
-        ttk.Button(row, text="Save storage settings", style="Accent.TButton", command=self._save_storage_settings).pack(side="left")
-        ttk.Button(row, text="Write test", command=self._test_storage).pack(side="left", padx=8)
-        ttk.Button(row, text="Create / verify vault", command=self._initialize_vault).pack(side="left", padx=8)
-        ttk.Button(row, text="Open folder", command=self._open_vault).pack(side="left", padx=8)
-        self._scan_candidates()
-
     def _build_protection(self) -> None:
-        intro = ttk.Label(self.protection_tab, text="Read-only device/OS checks first. BitLocker enablement is a separate, elevated, interactive workflow; firmware settings are never changed automatically.",
-                          style="Sub.TLabel", wraplength=940)
-        intro.pack(anchor="w", pady=(0, 12))
-        report_box = ttk.LabelFrame(self.protection_tab, text="Host capability report", padding=12)
-        report_box.pack(fill="both", expand=True)
-        self.protection_report = tk.Text(report_box, wrap="word", height=17, state="disabled", font=("Consolas", 9), relief="flat", bg="#ffffff")
-        self.protection_report.pack(fill="both", expand=True)
+        cards = ttk.Frame(self.protection_tab)
+        cards.pack(fill="x", pady=(0, 12))
+        self.prot_card_vars: dict[str, tk.StringVar] = {}
+        self.prot_card_labels: dict[str, ttk.Label] = {}
+        for idx, (key, title) in enumerate([
+            ("edition", "System & Edition"),
+            ("encryption", "Disk Encryption"),
+            ("tpm", "TPM Security Chip"),
+            ("secure_boot", "Secure Boot"),
+        ]):
+            var = tk.StringVar(value="Checking...")
+            card, lbl = self._card(cards, title, var)
+            padx = (0, 8) if idx == 0 else (8, 0) if idx == 3 else 4
+            card.pack(side="left", fill="both", expand=True, padx=padx)
+            self.prot_card_vars[key] = var
+            self.prot_card_labels[key] = lbl
+
+        next_box = ttk.LabelFrame(self.protection_tab, text="What This Means & Recommended Next Step", padding=12)
+        next_box.pack(fill="x", pady=(0, 12))
+        self.protection_next_var = tk.StringVar(value="Running read-only hardware and OS checks...")
+        ttk.Label(next_box, textvariable=self.protection_next_var, wraplength=960, justify="left").pack(anchor="w")
+
         row = ttk.Frame(self.protection_tab)
-        row.pack(fill="x", pady=(10, 0))
-        ttk.Button(row, text="Refresh read-only checks", command=self._refresh_protection).pack(side="left")
-        self.bitlocker_button = ttk.Button(row, text="Guided BitLocker setup…", style="Accent.TButton", command=self._start_bitlocker)
-        self.bitlocker_button.pack(side="left", padx=10)
-        ttk.Button(row, text="Open manual boot-protection checklist", command=self._show_boot_checklist).pack(side="left", padx=4)
-        self.protection_status_var = tk.StringVar(value="")
-        ttk.Label(self.protection_tab, textvariable=self.protection_status_var, style="Sub.TLabel", wraplength=900).pack(anchor="w", pady=(9, 0))
+        row.pack(fill="x", pady=(0, 10))
+        ttk.Button(row, text="Refresh checks", command=self._refresh_protection).pack(side="left")
+        self.relaunch_admin_button = ttk.Button(row, text="Relaunch as Administrator", command=self._relaunch_as_admin)
+        if os.name == "nt":
+            self.relaunch_admin_button.pack(side="left", padx=(8, 0))
+        self.bitlocker_button = ttk.Button(row, text="Guided BitLocker Setup...", style="Accent.TButton", command=self._start_bitlocker)
+        self.bitlocker_button.pack(side="left", padx=8)
+        ttk.Button(row, text="Manual BIOS / UEFI Checklist", command=self._show_boot_checklist).pack(side="left", padx=4)
+
+        report_box = ttk.LabelFrame(self.protection_tab, text="Full Read-Only Hardware Report", padding=12)
+        report_box.pack(fill="both", expand=True)
+        self.protection_report = tk.Text(report_box, wrap="word", height=12, state="disabled", font=("Consolas", 9), relief="flat", bg="#ffffff")
+        self.protection_report.pack(fill="both", expand=True)
 
     def _build_updates(self) -> None:
         intro = ttk.Label(
             self.updates_tab,
-            text="Check GitHub Releases directly from TripWire OS. Every downloaded release asset is verified against its published SHA256SUMS.txt checksum before installation.",
+            text="Update TripWire OS directly from GitHub Releases. Every downloaded file is strictly verified against its published SHA256SUMS.txt checksum before installation.",
             style="Sub.TLabel",
-            wraplength=940,
+            wraplength=980,
         )
         intro.pack(anchor="w", pady=(0, 14))
 
         cards = ttk.Frame(self.updates_tab)
         cards.pack(fill="x", pady=(0, 12))
         self.current_version_var = tk.StringVar(value=f"v{__version__}")
-        self.latest_version_var = tk.StringVar(value="Not checked yet")
+        self.latest_version_var = tk.StringVar(value="Checking...")
         self.install_mode_var = tk.StringVar(value="Standalone app (.exe)" if is_frozen_executable() else "Python package")
-        self._card(cards, "Installed version", self.current_version_var).pack(side="left", fill="both", expand=True, padx=(0, 10))
-        self._card(cards, "Latest GitHub release", self.latest_version_var).pack(side="left", fill="both", expand=True, padx=5)
-        self._card(cards, "Install type", self.install_mode_var).pack(side="left", fill="both", expand=True, padx=(10, 0))
+        u1, _ = self._card(cards, "Installed Version", self.current_version_var)
+        u2, _ = self._card(cards, "Latest GitHub Release", self.latest_version_var)
+        u3, _ = self._card(cards, "Install Type", self.install_mode_var)
+        u1.pack(side="left", fill="both", expand=True, padx=(0, 8))
+        u2.pack(side="left", fill="both", expand=True, padx=4)
+        u3.pack(side="left", fill="both", expand=True, padx=(8, 0))
 
         action_row = ttk.Frame(self.updates_tab)
         action_row.pack(fill="x", pady=(0, 10))
@@ -309,18 +739,43 @@ class TripWireApp:
         ttk.Button(action_row, text="Open GitHub Releases", command=lambda: webbrowser.open(RELEASES_PAGE_URL)).pack(side="right", padx=(0, 8))
 
         self.update_status_var = tk.StringVar(value="Click 'Check for updates' to query GitHub Releases and SHA-256 checksums.")
-        ttk.Label(self.updates_tab, textvariable=self.update_status_var, wraplength=940).pack(anchor="w", pady=(0, 10))
+        ttk.Label(self.updates_tab, textvariable=self.update_status_var, wraplength=980).pack(anchor="w", pady=(0, 10))
 
-        notes_box = ttk.LabelFrame(self.updates_tab, text="Release details & SHA-256 verification", padding=12)
+        notes_box = ttk.LabelFrame(self.updates_tab, text="Release Details & SHA-256 Verification", padding=12)
         notes_box.pack(fill="both", expand=True)
         self.update_details = tk.Text(notes_box, wrap="word", height=14, state="disabled", font=("Consolas", 9), relief="flat", bg="#ffffff")
         self.update_details.pack(fill="both", expand=True)
+
+    def _set_card_tone(self, label: ttk.Label, tone: str) -> None:
+        label.configure(foreground=self.TONE_COLORS.get(tone, self.TONE_COLORS["neutral"]))
+
+    def _set_badge(self, key: str, done: bool) -> None:
+        badge = self._step_badges.get(key)
+        if not badge:
+            return
+        if done:
+            badge.configure(text="DONE", background="#dcfce7", foreground="#166534")
+        else:
+            badge.configure(text="TODO", background="#fef3c7", foreground="#92400e")
 
     def _set_update_details(self, text: str) -> None:
         self.update_details.configure(state="normal")
         self.update_details.delete("1.0", "end")
         self.update_details.insert("1.0", text)
         self.update_details.configure(state="disabled")
+
+    def _silent_update_check(self) -> None:
+        if self._update_busy:
+            return
+
+        def worker() -> None:
+            try:
+                result = check_for_updates(__version__, timeout=8.0)
+                self.root.after(0, lambda: self._on_update_check_done(result, None, silent=True))
+            except UpdateError:
+                self.root.after(0, lambda: self.latest_version_var.set("Check manually"))
+
+        threading.Thread(target=worker, daemon=True).start()
 
     def _check_updates(self) -> None:
         if self._update_busy:
@@ -333,20 +788,21 @@ class TripWireApp:
         def worker() -> None:
             try:
                 result = check_for_updates(__version__)
-                self.root.after(0, lambda: self._on_update_check_done(result, None))
+                self.root.after(0, lambda: self._on_update_check_done(result, None, silent=False))
             except UpdateError as exc:
-                self.root.after(0, lambda err=exc: self._on_update_check_done(None, str(err)))
+                self.root.after(0, lambda err=exc: self._on_update_check_done(None, str(err), silent=False))
 
         threading.Thread(target=worker, daemon=True).start()
 
-    def _on_update_check_done(self, result: UpdateCheckResult | None, error: str | None) -> None:
+    def _on_update_check_done(self, result: UpdateCheckResult | None, error: str | None, *, silent: bool = False) -> None:
         self._update_busy = False
         self.check_update_button.configure(state="normal")
         if error or result is None:
-            self._latest_update = None
-            self.latest_version_var.set("Check failed")
-            self.update_status_var.set(error or "Could not check for updates.")
-            self._set_update_details(f"Error: {error}\n\nReleases Hub: {PAGES_URL}\nGitHub Releases: {RELEASES_PAGE_URL}")
+            if not silent:
+                self._latest_update = None
+                self.latest_version_var.set("Check failed")
+                self.update_status_var.set(error or "Could not check for updates.")
+                self._set_update_details(f"Error: {error}\n\nReleases Hub: {PAGES_URL}\nGitHub Releases: {RELEASES_PAGE_URL}")
             return
 
         self._latest_update = result
@@ -370,12 +826,15 @@ class TripWireApp:
         self._set_update_details("\n".join(lines))
 
         if result.update_available:
+            self.update_banner_button.configure(text=f"Update available: {result.tag_name}")
+            self.update_banner_button.pack(side="left", padx=(0, 8))
             if asset and asset.sha256:
-                self.update_status_var.set(f"Update available: {result.tag_name}. SHA-256 checksum found; ready to download and install.")
+                self.update_status_var.set(f"Update available: {result.tag_name}. SHA-256 checksum verified in manifest; ready to install.")
                 self.install_update_button.configure(state="normal")
             else:
-                self.update_status_var.set(f"Update available: {result.tag_name}. Download manually from the Releases Hub (no verified platform asset matched).")
+                self.update_status_var.set(f"Update available: {result.tag_name}. Download manually from the Releases Hub.")
         else:
+            self.update_banner_button.pack_forget()
             self.update_status_var.set(f"Up to date. You are running v{__version__} (latest release is {result.tag_name}).")
 
     def _install_update(self) -> None:
@@ -444,40 +903,74 @@ class TripWireApp:
         self.config_path = save_config(self.config, self.config_path)
         self.storage = VaultStorage(self.config.storage, self.state_dir)
 
-    def _save_camera_setting(self) -> None:
-        previous = self.config.camera.enabled
-        self.config.camera.enabled = bool(self.camera_enabled_var.get())
+    def _save_rules_settings(self) -> None:
         try:
+            selected_triggers = [code for code, var in self.trigger_vars.items() if var.get()]
+            if not selected_triggers:
+                selected_triggers = ["LOGIN_FAILED"]
+                self.trigger_vars["LOGIN_FAILED"].set(True)
+
+            self.config.camera.enabled = bool(self.camera_enabled_var.get())
+            self.config.camera.capture_on = selected_triggers
+            self.config.camera.device_index = int(self.camera_index_var.get().strip())
+            self.config.camera.allow_capture_without_external_storage = bool(self.local_fallback_var.get())
+
+            self.config.agent.off_hours_start = self.off_start_var.get().strip()
+            self.config.agent.off_hours_end = self.off_end_var.get().strip()
+            self.config.agent.capture_cooldown_seconds = int(self.capture_cooldown_var.get().strip())
+            self.config.agent.poll_interval_seconds = int(self.poll_interval_var.get().strip())
+            self.config.agent.event_log_cooldown_seconds = int(self.burst_window_var.get().strip())
+
+            self.config.monitors.windows_security = bool(self.mon_win_sec_var.get())
+            self.config.monitors.windows_usb_storage = bool(self.mon_win_usb_var.get())
+            self.config.monitors.linux_auth_log = bool(self.mon_lin_auth_var.get())
+            self.config.monitors.linux_usb_storage = bool(self.mon_lin_usb_var.get())
+            self.config.monitors.linux_external_mounts = bool(self.mon_lin_mnt_var.get())
+
             self._save_config()
-            self.camera_card_var.set("Enabled · opt-in" if self.config.camera.enabled else "Off by default")
-            self.top_status.set("Settings saved")
+            self.rules_status_var.set("Saved! Restart the agent if it is currently running to apply new monitor timings.")
+            self.top_status.set("Rules & camera settings saved")
+            self._update_overview()
         except Exception as exc:
-            self.config.camera.enabled = previous
-            self.camera_enabled_var.set(previous)
-            messagebox.showerror("Could not save", str(exc), parent=self.root)
+            messagebox.showerror("Invalid settings", str(exc), parent=self.root)
 
     def _update_overview(self) -> None:
         running = self.agent_process is not None and self.agent_process.poll() is None
-        self.agent_card_var.set("Running in this session" if running else "Stopped in this session")
+        self.agent_card_var.set("Running" if running else "Stopped")
+        self._set_card_tone(self.agent_card_lbl, "ok" if running else "warn")
+
         status = self.storage.status()
-        self.vault_card_var.set("Ready" if status.available else "Not ready")
-        self.camera_card_var.set("Enabled · opt-in" if self.config.camera.enabled else "Off by default")
+        self.vault_card_var.set("Connected & Ready" if status.available else "Not Connected")
+        self._set_card_tone(self.vault_card_lbl, "ok" if status.available else "warn")
+
+        self.camera_card_var.set("Enabled" if self.config.camera.enabled else "Off (safe default)")
+        self._set_card_tone(self.camera_card_lbl, "ok" if self.config.camera.enabled else "neutral")
+
+        prot_done = False
+        if self.profile:
+            cards = protection_card_states(self.profile)
+            enc_text, enc_tone = cards["encryption"]
+            self.protection_card_var.set(enc_text)
+            self._set_card_tone(self.protection_card_lbl, enc_tone)
+            prot_done = enc_tone == "ok"
+
+        self._set_badge("vault", status.available)
+        self._set_badge("camera", self.config.camera.enabled)
+        self._set_badge("agent", running)
+        self._set_badge("protection", prot_done)
+
         if not running:
-            self.agent_status_var.set("Agent process is stopped. Start it here, or install the explicit current-user run-at-sign-in task on Windows.")
+            self.agent_status_var.set("Agent is stopped. Click 'Start agent' to begin monitoring this session, or click 'Auto-start at sign-in' on Windows.")
         if status.available:
-            self.top_status.set(f"Vault ready · {status.free_mb:.0f} MB free" if status.free_mb is not None else "Vault ready")
+            self.top_status.set(f"USB Vault Ready ({status.free_mb:.0f} MB free)" if status.free_mb is not None else "USB Vault Ready")
         else:
-            self.top_status.set("External vault not ready · metadata queues locally")
+            self.top_status.set("USB Vault not connected (events queue locally)")
+
         system = platform.system()
-        if system == "Windows":
-            monitors = "Windows Security log (4625/4624/4800/4801) and USB disk inventory"
-        elif system == "Linux":
-            monitors = "auth/SSH log patterns, sysfs USB/removable disk inventory, and external mount changes (coverage depends on distro logs/permissions)"
-        elif system == "Darwin":
-            monitors = "external mount changes; local logon/unlock events are not yet monitored"
-        else:
-            monitors = "no native detector adapter is available"
-        self.coverage_var.set(f"Detected host: {system} · {monitors}.\nConfig: {self.config_path or 'default per-user path'}\nCapture triggers: {', '.join(self.config.camera.capture_on) or 'none'} · capture cooldown {self.config.agent.capture_cooldown_seconds}s · failed-event coalescing {self.config.agent.event_log_cooldown_seconds}s.")
+        triggers_text = ", ".join(friendly_event_name(t) for t in self.config.camera.capture_on) or "None"
+        self.coverage_var.set(
+            f"Host OS: {system}  |  Photo triggers: {triggers_text}  |  Photo cooldown: {self.config.agent.capture_cooldown_seconds}s  |  Quiet hours: {self.config.agent.off_hours_start} to {self.config.agent.off_hours_end}"
+        )
 
     def _refresh_agent_status(self) -> None:
         if self.agent_process is not None and self.agent_process.poll() is not None:
@@ -485,11 +978,11 @@ class TripWireApp:
             self.agent_process = None
             self.start_button.configure(state="normal")
             self.stop_button.configure(state="disabled")
-            self.agent_status_var.set(f"Agent exited (code {code}). Check the local agent log for detector permissions/errors.")
+            self.agent_status_var.set(f"Agent exited (code {code}). Click 'Open agent log' to see permission or monitor details.")
         elif self.agent_process is not None:
             self.start_button.configure(state="disabled")
             self.stop_button.configure(state="normal")
-            self.agent_status_var.set(f"Agent is running (PID {self.agent_process.pid}) in this interactive session.")
+            self.agent_status_var.set(f"Agent is running in the background (PID {self.agent_process.pid}).")
         self._refresh_agent_log()
         self._update_overview()
 
@@ -504,14 +997,14 @@ class TripWireApp:
                     snippets.append(f"{log_path.name}:\n" + "\n".join(lines).strip())
             except OSError:
                 continue
-        self.agent_log_var.set("\n\n".join(snippets) if snippets else "Agent output/health will appear here after startup.")
+        self.agent_log_var.set("\n\n".join(snippets) if snippets else "Recent agent status messages will appear here once started.")
 
     def _open_agent_log(self) -> None:
         log_path = self.state_dir / "agent.log"
         if not log_path.exists():
             log_path = self.state_dir / "agent-console.log"
         if not log_path.exists():
-            messagebox.showinfo("No agent log", "Start the agent first; its logs are stored in the local TripWire state directory.", parent=self.root)
+            messagebox.showinfo("No agent log yet", "Start the agent first; logs are stored in your local TripWire state folder.", parent=self.root)
             return
         self._open_path(log_path)
 
@@ -532,9 +1025,14 @@ class TripWireApp:
                 env["PYTHONPATH"] = str(source_root) + (os.pathsep + previous if previous else "")
                 command = [sys.executable, "-m", "tripwire", "agent", "--config", str(self.config_path)] if self.config_path else [sys.executable, "-m", "tripwire", "agent"]
             flags = subprocess.CREATE_NEW_PROCESS_GROUP | subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0
-            # Keep output local to the current user's state directory, not the evidence vault.
-            self.agent_process = subprocess.Popen(command, stdout=self.agent_log_handle, stderr=subprocess.STDOUT,
-                                                  stdin=subprocess.DEVNULL, env=env, creationflags=flags)
+            self.agent_process = subprocess.Popen(
+                command,
+                stdout=self.agent_log_handle,
+                stderr=subprocess.STDOUT,
+                stdin=subprocess.DEVNULL,
+                env=env,
+                creationflags=flags,
+            )
             self.start_button.configure(state="disabled")
             self.stop_button.configure(state="normal")
             self._refresh_agent_status()
@@ -597,10 +1095,9 @@ class TripWireApp:
         if os.name != "nt":
             return
         try:
-            result = subprocess.run(["schtasks.exe", "/Query", "/TN", "TripWireAgent", "/FO", "LIST"],
-                                    capture_output=True, text=True, timeout=10, check=False)
-            text = result.stdout.strip() or result.stderr.strip() or "Task not found."
-            messagebox.showinfo("Scheduled task status", text, parent=self.root)
+            result = subprocess.run(["schtasks.exe", "/Query", "/TN", "TripWireAgent", "/FO", "LIST"], capture_output=True, text=True, timeout=10, check=False)
+            text = result.stdout.strip() or result.stderr.strip() or "No TripWireAgent scheduled task found."
+            messagebox.showinfo("Auto-start task status", text, parent=self.root)
         except (OSError, subprocess.TimeoutExpired) as exc:
             messagebox.showerror("Task query failed", str(exc), parent=self.root)
 
@@ -612,7 +1109,8 @@ class TripWireApp:
         except Exception as exc:
             self.event_count_var.set(f"Could not read evidence records: {exc}")
             return
-        event_filter = self.event_filter_var.get() if hasattr(self, "event_filter_var") else "All"
+        selected_filter_label = self.event_filter_var.get() if hasattr(self, "event_filter_var") else "All Events"
+        event_filter = self._filter_map.get(selected_filter_label, "ALL")
         date_filter = self.date_filter_var.get().strip() if hasattr(self, "date_filter_var") else ""
         if date_filter:
             try:
@@ -627,24 +1125,47 @@ class TripWireApp:
         for record in records:
             event_type = str(record.get("event_type", "UNKNOWN"))
             timestamp = str(record.get("timestamp", ""))
-            if event_filter != "All" and event_type != event_filter:
+            if event_filter != "ALL" and event_type != event_filter:
                 continue
             if date_filter and not timestamp.startswith(date_filter):
                 continue
             event_id = str(record.get("event_id") or f"row-{shown}")
             self._events_by_id[event_id] = record
             self.events_tree.insert("", "end", iid=event_id, values=(
-                timestamp.replace("T", " ").replace("Z", " UTC"), event_type,
-                record.get("username") or "-", record.get("camera_status") or "-",
-                ", ".join(record.get("risk_flags") or []) or "-",
+                timestamp.replace("T", " ").replace("Z", " UTC"),
+                friendly_event_name(event_type),
+                record.get("username") or "-",
+                friendly_camera_status(record.get("camera_status")),
+                friendly_risk_flags(record.get("risk_flags")),
             ))
             shown += 1
-        self.event_count_var.set(f"Showing {shown} event(s); evidence on external storage when available, otherwise queued locally.")
+        if shown == 0:
+            self.event_count_var.set("No matching events yet. Click 'Send Test Alert' to verify logging.")
+        else:
+            self.event_count_var.set(f"Showing {shown} event(s). Saved on USB vault when connected, otherwise queued locally.")
 
     def _clear_filters(self) -> None:
-        self.event_filter_var.set("All")
+        self.event_filter_var.set("All Events")
         self.date_filter_var.set("")
         self._refresh_events()
+
+    def _send_test_alert(self) -> None:
+        event = TripWireEvent(
+            event_type="TEST_ALERT",
+            source="TripWire desktop test button",
+            details={"synthetic": True, "note": "Manual test alert to verify logging and viewer."},
+        )
+        event.camera_status = "not_requested"
+        saved, message = self.storage.record_event(event)
+        self._refresh_events()
+        if event.event_id in self._events_by_id:
+            self.events_tree.selection_set(event.event_id)
+            self._on_select_event()
+        messagebox.showinfo(
+            "Test alert recorded",
+            f"Test alert {'saved to USB vault' if saved else 'queued locally'}.\n{message}",
+            parent=self.root,
+        )
 
     def _on_select_event(self, _event=None) -> None:
         selection = self.events_tree.selection()
@@ -653,30 +1174,36 @@ class TripWireApp:
         record = self._events_by_id.get(selection[0])
         if not record:
             return
+        if self.show_raw_json_var.get():
+            text = json.dumps(record, indent=2, ensure_ascii=False, default=str)
+            self.event_detail.configure(font=("Consolas", 9))
+        else:
+            text = format_event_summary(record)
+            self.event_detail.configure(font=("Segoe UI", 9))
         self.event_detail.configure(state="normal")
         self.event_detail.delete("1.0", "end")
-        self.event_detail.insert("1.0", json.dumps(record, indent=2, ensure_ascii=False, default=str))
+        self.event_detail.insert("1.0", text)
         self.event_detail.configure(state="disabled")
         self._show_preview(record)
 
     def _show_preview(self, record: dict[str, Any]) -> None:
         path = self.storage.resolve_capture(record.get("file_path"))
         if not path:
-            self.preview_label.configure(text="No capture file for this event.", image="")
+            self.preview_label.configure(text="No photo saved\nfor this event.", image="")
             self._preview_image = None
             return
         try:
             from PIL import Image, ImageTk  # type: ignore[import-not-found]
 
             image = Image.open(path)
-            image.thumbnail((240, 150))
+            image.thumbnail((250, 160))
             self._preview_image = ImageTk.PhotoImage(image)
             self.preview_label.configure(image=self._preview_image, text="")
         except ImportError:
-            self.preview_label.configure(text=f"Image saved:\n{path.name}\nInstall the 'preview' extra to preview here.", image="")
+            self.preview_label.configure(text=f"Photo saved:\n{path.name}\nClick 'Open selected photo' to view.", image="")
             self._preview_image = None
         except Exception as exc:
-            self.preview_label.configure(text=f"Could not preview image:\n{exc}", image="")
+            self.preview_label.configure(text=f"Could not preview photo:\n{exc}", image="")
             self._preview_image = None
 
     def _selected_record(self) -> dict[str, Any] | None:
@@ -687,7 +1214,7 @@ class TripWireApp:
         record = self._selected_record()
         path = self.storage.resolve_capture(record.get("file_path") if record else None)
         if not path:
-            messagebox.showinfo("No evidence image", "The selected event has no currently available image.", parent=self.root)
+            messagebox.showinfo("No photo", "The selected event does not have a photo file available right now.", parent=self.root)
             return
         self._open_path(path)
 
@@ -713,7 +1240,7 @@ class TripWireApp:
 
     def _browse_mount(self) -> None:
         initial = self.mount_path_var.get() or str(Path.home())
-        selected = filedialog.askdirectory(title="Select mounted external volume root", initialdir=initial, parent=self.root)
+        selected = filedialog.askdirectory(title="Select mounted external drive root", initialdir=initial, parent=self.root)
         if selected:
             self.mount_path_var.set(selected)
 
@@ -723,21 +1250,62 @@ class TripWireApp:
         except Exception:
             candidates = []
         self._candidate_items = candidates
-        self.candidate_combo["values"] = [
-            f"{item.get('mount_path')}  ·  {item.get('label') or 'no label'}  ·  {item.get('kind') or 'volume'}"
+        values = [
+            f"{item.get('mount_path')}  ({item.get('label') or 'no label'}, {item.get('kind') or 'external drive'})"
             for item in candidates
         ]
-        if not candidates:
-            self.candidate_var.set("No external-volume candidates detected")
+        self.candidate_combo["values"] = values
+        if candidates:
+            self.candidate_combo.current(0)
+            if not self.mount_path_var.get().strip():
+                self._select_candidate()
+        else:
+            self.candidate_var.set("No external USB drives detected - plug one in and click Rescan")
 
     def _select_candidate(self, _event=None) -> None:
         selection = self.candidate_combo.current()
-        if selection < 0 or selection >= len(getattr(self, "_candidate_items", [])):
+        if selection < 0 or selection >= len(self._candidate_items):
             return
         candidate = self._candidate_items[selection]
         self.mount_path_var.set(candidate.get("mount_path", ""))
         self.label_var.set(candidate.get("label", ""))
         self.uuid_var.set(candidate.get("uuid", ""))
+
+    def _quick_setup_storage(self) -> None:
+        selection = self.candidate_combo.current()
+        if selection >= 0 and selection < len(self._candidate_items):
+            self._select_candidate()
+        if not self.mount_path_var.get().strip():
+            messagebox.showwarning("No drive selected", "Plug in a USB drive, click 'Rescan drives', and select it first (or browse manually below).", parent=self.root)
+            return
+        self.config.storage.mount_path = self.mount_path_var.get().strip() or None
+        self.config.storage.expected_label = self.label_var.get().strip() or None
+        self.config.storage.expected_uuid = self.uuid_var.get().strip() or None
+        if not self.config.storage.expected_label and not self.config.storage.expected_uuid:
+            self.config.storage.allow_unverified_mount = True
+            self.unverified_var.set(True)
+        else:
+            self.config.storage.allow_unverified_mount = bool(self.unverified_var.get())
+        try:
+            self._save_config()
+            status = self.storage.initialize()
+            if not status.available:
+                self._refresh_storage()
+                messagebox.showerror("Vault setup failed", status.reason, parent=self.root)
+                return
+            ok, write_msg = self.storage.test_write()
+            self._refresh_storage()
+            self._update_overview()
+            if ok:
+                messagebox.showinfo(
+                    "External vault ready",
+                    f"TripWire_Vault is set up and verified!\n\nVault folder:\n{status.vault_path}\n\nWrite test: {write_msg}",
+                    parent=self.root,
+                )
+            else:
+                messagebox.showwarning("Vault created, write test failed", write_msg, parent=self.root)
+        except Exception as exc:
+            messagebox.showerror("Could not set up vault", str(exc), parent=self.root)
 
     def _save_storage_settings(self) -> None:
         self.config.storage.mount_path = self.mount_path_var.get().strip() or None
@@ -747,7 +1315,8 @@ class TripWireApp:
         try:
             self._save_config()
             self._refresh_storage()
-            messagebox.showinfo("Storage settings saved", "Volume identity settings saved. The vault has not been initialized yet.", parent=self.root)
+            self._update_overview()
+            messagebox.showinfo("Storage settings saved", "Drive identity settings saved. Click 'Create / verify vault folders' next if needed.", parent=self.root)
         except Exception as exc:
             messagebox.showerror("Could not save storage settings", str(exc), parent=self.root)
 
@@ -756,15 +1325,21 @@ class TripWireApp:
             return
         status = self.storage.status()
         if status.available:
-            free = f" · {status.free_mb:.1f} MB free" if status.free_mb is not None else ""
-            self.storage_status_var.set(f"READY - {status.reason}\nMount: {status.mount_path}\nVault: {status.vault_path}{free}\nLabel: {status.label or 'not reported'} · ID: {status.uuid or 'not reported'}")
+            free = f" ({status.free_mb:.1f} MB free)" if status.free_mb is not None else ""
+            self.storage_status_var.set(
+                f"READY - {status.reason}\nDrive: {status.mount_path}{free}\nVault folder: {status.vault_path}\nLabel: {status.label or 'not reported'}  |  ID: {status.uuid or 'not reported'}"
+            )
+            self.storage_status_label.configure(foreground="#15803d")
         else:
-            self.storage_status_var.set(f"NOT READY - {status.reason}\nQueued event metadata: {self.storage.pending_path}\nNo image is captured locally unless that option is explicitly enabled.")
+            self.storage_status_var.set(
+                f"NOT CONNECTED - {status.reason}\nEvents are safely queued locally at: {self.storage.pending_path}\nPhotos are skipped while disconnected unless local fallback is turned on in Rules & Camera."
+            )
+            self.storage_status_label.configure(foreground="#b45309")
 
     def _test_storage(self) -> None:
         status = self.storage.status()
         if not status.available:
-            messagebox.showwarning("Volume not ready", status.reason, parent=self.root)
+            messagebox.showwarning("Drive not ready", status.reason, parent=self.root)
             return
         ok, message = self.storage.test_write()
         if ok:
@@ -775,7 +1350,7 @@ class TripWireApp:
     def _initialize_vault(self) -> None:
         status = self.storage.initialize()
         if status.available:
-            messagebox.showinfo("Vault ready", f"Created/verified:\n{status.vault_path}", parent=self.root)
+            messagebox.showinfo("Vault ready", f"Created and verified:\n{status.vault_path}", parent=self.root)
         else:
             messagebox.showerror("Could not initialize vault", status.reason, parent=self.root)
         self._refresh_storage()
@@ -783,18 +1358,31 @@ class TripWireApp:
 
     def _test_camera(self) -> None:
         status = self.storage.status()
-        if not status.available and not self.config.camera.allow_capture_without_external_storage:
-            messagebox.showwarning("External vault required", "Connect and verify the configured external volume before a camera test. No test image was taken.", parent=self.root)
+        allow_local = bool(self.local_fallback_var.get()) if hasattr(self, "local_fallback_var") else self.config.camera.allow_capture_without_external_storage
+        if not status.available and not allow_local:
+            messagebox.showwarning(
+                "External USB vault required",
+                "Connect and set up your external USB drive in the Storage tab first, OR check 'Allow saving photos locally' in Rules & Camera.",
+                parent=self.root,
+            )
             return
-        if not messagebox.askyesno("Camera privacy check", "This will access the webcam once and write a test image. Ensure camera permission/consent is in place and the OS camera indicator remains visible. Continue?", parent=self.root):
+        if not messagebox.askyesno(
+            "Webcam test confirmation",
+            "This will access the webcam once and save a test photo. Make sure the OS camera light stays visible and you consent to this test. Continue?",
+            parent=self.root,
+        ):
             return
+        try:
+            dev_idx = int(self.camera_index_var.get().strip())
+        except Exception:
+            dev_idx = self.config.camera.device_index
         event_id = f"test-{datetime.now().strftime('%Y%m%d%H%M%S')}"
-        target, logical = self.storage.capture_target(event_id, self.config.camera.allow_capture_without_external_storage)
+        target, logical = self.storage.capture_target(event_id, allow_local)
         if target is None:
-            messagebox.showerror("No image destination", "No safe image destination is available.", parent=self.root)
+            messagebox.showerror("No photo destination", "No safe photo destination is available.", parent=self.root)
             return
-        result = CameraCapture().capture(target, self.config.camera.device_index, writer=self.storage.write_capture)
-        event = TripWireEvent("TEST_CAMERA_CAPTURE", source="TripWire desktop camera test", details={"synthetic": True})
+        result = CameraCapture().capture(target, dev_idx, writer=self.storage.write_capture)
+        event = TripWireEvent("TEST_CAMERA_CAPTURE", source="TripWire desktop webcam test", details={"synthetic": True})
         event.camera_status = result.status
         if result.success:
             event.file_path = logical
@@ -805,10 +1393,34 @@ class TripWireApp:
                 pass
         saved, storage_message = self.storage.record_event(event)
         if result.success:
-            messagebox.showinfo("Camera test complete", f"Image saved: {logical}\nEvent record: {'saved to vault' if saved else 'queued locally'}\n{storage_message}", parent=self.root)
+            messagebox.showinfo("Webcam test complete", f"Photo saved: {logical}\nRecord: {'saved to USB vault' if saved else 'queued locally'}\n{storage_message}", parent=self.root)
         else:
-            messagebox.showwarning("Camera test unavailable", f"{result.message or result.status}\nThe test attempt was logged.", parent=self.root)
+            messagebox.showwarning("Webcam unavailable", f"{result.message or result.status}\nThe test attempt was logged.", parent=self.root)
         self._refresh_events()
+
+    def _relaunch_as_admin(self) -> None:
+        if os.name != "nt":
+            return
+        if not messagebox.askyesno(
+            "Relaunch as Administrator",
+            "Windows requires Administrator rights to read full BitLocker, TPM, and Secure Boot status. Open an elevated TripWire OS window now?",
+            parent=self.root,
+        ):
+            return
+        try:
+            import ctypes
+
+            if is_frozen_executable():
+                exe = sys.executable
+                params = subprocess.list2cmdline(["gui", "--config", str(self.config_path)] if self.config_path else ["gui"])
+            else:
+                exe = sys.executable
+                params = subprocess.list2cmdline(["-m", "tripwire", "gui", "--config", str(self.config_path)] if self.config_path else ["-m", "tripwire", "gui"])
+            result = ctypes.windll.shell32.ShellExecuteW(None, "runas", exe, params, None, 1)
+            if result <= 32:
+                raise OSError(f"Elevation request failed (code {result}).")
+        except Exception as exc:
+            messagebox.showerror("Could not relaunch as Administrator", str(exc), parent=self.root)
 
     def _refresh_protection(self) -> None:
         try:
@@ -823,28 +1435,28 @@ class TripWireApp:
                 and (self.profile.bitlocker_protection or "").casefold() != "on"
             )
             self.bitlocker_button.configure(state="normal" if can_enable else "disabled")
-            if self.profile.os_name != "Windows":
-                status = "BitLocker setup is Windows-only; use the OS-specific guidance above."
-            elif can_enable:
-                status = "Read-only pre-flight is ready. The elevated helper performs fresh checks and still requires two typed confirmations."
-            else:
-                status = "BitLocker setup is disabled until edition/cmdlet, TPM, and fully-decrypted system-volume checks all pass. Unknown checks are not treated as safe."
-            self.protection_status_var.set(status)
+            for key, (text, tone) in protection_card_states(self.profile).items():
+                if key in self.prot_card_vars:
+                    self.prot_card_vars[key].set(text)
+                    self._set_card_tone(self.prot_card_labels[key], tone)
+            self.protection_next_var.set(protection_next_step_text(self.profile, can_enable))
+            if os.name == "nt" and hasattr(self, "relaunch_admin_button"):
+                self.relaunch_admin_button.configure(state="disabled" if self.profile.administrator else "normal")
         except Exception as exc:
             self.profile = None
             if hasattr(self, "bitlocker_button"):
                 self.bitlocker_button.configure(state="disabled")
-            if hasattr(self, "protection_status_var"):
-                self.protection_status_var.set("Protection checks failed; unknown checks are not safe to enable BitLocker.")
-            report = f"Could not inspect this host: {exc}"
+            self.protection_next_var.set("Hardware checks failed; BitLocker setup stays disabled until checks succeed.")
+            report = f"Could not inspect this laptop: {exc}"
         self.protection_report.configure(state="normal")
         self.protection_report.delete("1.0", "end")
         self.protection_report.insert("1.0", report)
         self.protection_report.configure(state="disabled")
+        self._update_overview()
 
     def _start_bitlocker(self) -> None:
         if os.name != "nt":
-            messagebox.showinfo("Not applicable", "BitLocker is Windows-only. See the read-only OS-specific guidance in this tab.", parent=self.root)
+            messagebox.showinfo("Not applicable", "BitLocker is Windows-only. Follow the OS guidance shown in this tab.", parent=self.root)
             return
         if not self.profile:
             self._refresh_protection()
@@ -852,45 +1464,52 @@ class TripWireApp:
                 or self.profile.tpm_present is not True or self.profile.tpm_ready is not True
                 or (self.profile.bitlocker_state or "").casefold() != "fullydecrypted"
                 or (self.profile.bitlocker_protection or "").casefold() == "on"):
-            messagebox.showwarning("Pre-flight not ready", "Edition/cmdlet, TPM, and fully-decrypted system-volume checks must all pass before launching the helper. Unknown checks are not treated as safe. No command was run.", parent=self.root)
+            messagebox.showwarning("Pre-flight not ready", "Edition, TPM, and decrypted-volume checks must all pass before launching BitLocker setup. No command was run.", parent=self.root)
             return
-        message = ("The helper opens a separate elevated PowerShell window and performs fresh edition, TPM, volume, and recovery-path checks.\n\n"
-                   "It refuses unsupported editions, an unready TPM, an already encrypted system volume, or a key path on the system drive. It requires two typed confirmations, writes the recovery key before starting encryption, and displays it in that PowerShell window.\n\n"
-                   "The key file is sensitive plaintext unless its destination volume is encrypted. Keep another secure copy off this laptop. Continue to choose a destination?")
+        message = (
+            "TripWire will open a separate elevated PowerShell window and run fresh edition, TPM, volume, and recovery-path checks.\n\n"
+            "It refuses unsupported editions, an unready TPM, an already encrypted drive, or a recovery key path on the Windows system drive. "
+            "It asks for two typed confirmations, saves your recovery key BEFORE starting encryption, and displays the key clearly.\n\n"
+            "Keep a second copy of your recovery key somewhere safe off this laptop. Continue to choose where to save the recovery key?"
+        )
         if not messagebox.askyesno("BitLocker safety pre-flight", message, icon="warning", parent=self.root):
             return
-        path = filedialog.asksaveasfilename(title="Save BitLocker recovery key on a separate volume", defaultextension=".txt",
-                                            filetypes=[("Text file", "*.txt"), ("All files", "*.*")], parent=self.root)
+        path = filedialog.asksaveasfilename(
+            title="Save BitLocker recovery key on a separate USB drive",
+            defaultextension=".txt",
+            filetypes=[("Text file", "*.txt"), ("All files", "*.*")],
+            parent=self.root,
+        )
         if not path:
             return
         if Path(path).exists():
-            messagebox.showerror("Refusing to overwrite", "Choose a new recovery-key file path. Existing files are not overwritten.", parent=self.root)
+            messagebox.showerror("Refusing to overwrite", "Choose a new file name for the recovery key. Existing files are never overwritten.", parent=self.root)
             return
-        if not messagebox.askyesno("Final launch confirmation", f"Launch the guarded helper with this destination?\n\n{path}\n\nThe helper performs additional typed confirmations and may start full-volume encryption.", icon="warning", parent=self.root):
+        if not messagebox.askyesno("Final launch confirmation", f"Launch the guarded BitLocker helper with this key destination?\n\n{path}\n\nYou will still type two confirmations inside PowerShell before encryption begins.", icon="warning", parent=self.root):
             return
         try:
             launch_bitlocker_setup(path)
-            messagebox.showinfo("PowerShell opened", "Review the pre-flight output in the new elevated PowerShell window. Encryption will not start unless its checks pass and both typed confirmations match.", parent=self.root)
+            messagebox.showinfo("PowerShell opened", "Review the pre-flight output in the elevated PowerShell window. Encryption will not start unless all checks pass and both typed confirmations match.", parent=self.root)
         except HardeningError as exc:
             messagebox.showerror("Could not launch BitLocker helper", str(exc), parent=self.root)
 
     def _show_boot_checklist(self) -> None:
         checklist = (
             "Physical boot-protection checklist (manual, device-specific)\n\n"
-            "1. Read the laptop manufacturer's UEFI/BIOS documentation and ensure a tested recovery path exists.\n"
-            "2. Set a unique firmware supervisor/admin password; do not reuse the Windows login password. Store it securely off-device.\n"
-            "3. Enable Secure Boot when supported and compatible with the installed OS.\n"
-            "4. Restrict external/USB/network boot after preparing and testing recovery media. Do not remove the only recovery path.\n"
-            "5. Confirm TPM is present/ready; never clear it as a shortcut.\n"
-            "6. Verify BitLocker/FileVault/LUKS state and recovery material from a separate device before relying on it.\n"
-            "7. Test screen lock, account recovery, and backups. Do not change firmware settings based solely on this generic checklist.\n\n"
-            "TripWire does not write firmware settings or promise that a device is tamper-proof."
+            "1. Read your laptop manufacturer's UEFI/BIOS guide and confirm you have a tested recovery path.\n"
+            "2. Set a unique UEFI/BIOS supervisor password (do not reuse your Windows login password) and store it safely off-device.\n"
+            "3. Keep Secure Boot enabled when supported by your OS.\n"
+            "4. Restrict USB/external boot order only after preparing and testing recovery media.\n"
+            "5. Confirm TPM is enabled and ready; never clear TPM as a troubleshooting shortcut.\n"
+            "6. Verify BitLocker, FileVault, or LUKS recovery keys from a separate device before relying on them.\n"
+            "7. Set an automatic screen-lock timeout so walk-away sessions stay protected.\n\n"
+            "TripWire never modifies firmware settings automatically."
         )
-        messagebox.showinfo("Manual boot-protection checklist", checklist, parent=self.root)
+        messagebox.showinfo("Manual BIOS / UEFI checklist", checklist, parent=self.root)
 
     def _on_close(self) -> None:
         if self.agent_process is not None and self.agent_process.poll() is None:
-            if messagebox.askyesno("Agent still running", "Stop the agent process started by this app before closing?", parent=self.root):
+            if messagebox.askyesno("Agent still running", "Stop the background agent started by this window before closing?", parent=self.root):
                 self._stop_agent()
         if self.agent_log_handle:
             try:
