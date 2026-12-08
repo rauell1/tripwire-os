@@ -8,6 +8,7 @@ from tripwire.hardening.profile import HostProtectionProfile
 
 try:
     from tripwire.ui.app import (
+        format_bytes_human,
         friendly_camera_status,
         friendly_event_name,
         friendly_risk_flags,
@@ -23,6 +24,9 @@ except ModuleNotFoundError:
 @unittest.skipUnless(_HAS_TK, "tkinter is not installed in this Python environment")
 class UIHelperTests(unittest.TestCase):
     def test_friendly_labels_and_summary(self) -> None:
+        self.assertEqual(format_bytes_human(512), "512 B")
+        self.assertEqual(format_bytes_human(2048), "2.0 KB")
+        self.assertEqual(format_bytes_human(75 * 1024 * 1024), "75.0 MB")
         self.assertEqual(friendly_event_name("LOGIN_FAILED"), "Wrong Password Attempt")
         self.assertEqual(friendly_event_name("USB_STORAGE_CONNECTED"), "USB Drive Connected")
         self.assertEqual(friendly_camera_status("captured"), "Photo saved")

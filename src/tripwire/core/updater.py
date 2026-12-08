@@ -290,6 +290,8 @@ def download_and_verify_asset(
     expected_sha256: str | None = None,
     *,
     timeout: float = 60.0,
+    progress_callback: Callable[[int, int], None] | None = None,
+    stage_callback: Callable[[str], None] | None = None,
 ) -> Path:
     """Download a release asset and strictly verify its SHA-256 checksum."""
     digest = (expected_sha256 or asset.sha256 or "").strip().lower()
@@ -308,14 +310,24 @@ def download_and_verify_asset(
         headers={"User-Agent": f"TripWire-OS/{__version__}"},
     )
     hasher = hashlib.sha256()
+    if stage_callback:
+        stage_callback("downloading")
     try:
         with urllib.request.urlopen(request, timeout=timeout) as response, part.open("wb") as handle:
+            content_length = response.headers.get("Content-Length")
+            total_bytes = int(content_length) if content_length and content_length.isdigit() else max(0, int(asset.size or 0))
+            downloaded = 0
+            if progress_callback:
+                progress_callback(0, total_bytes)
             while True:
                 chunk = response.read(65536)
                 if not chunk:
                     break
                 hasher.update(chunk)
                 handle.write(chunk)
+                downloaded += len(chunk)
+                if progress_callback:
+                    progress_callback(downloaded, total_bytes)
             handle.flush()
             os.fsync(handle.fileno())
     except (urllib.error.URLError, TimeoutError, OSError) as exc:
@@ -325,6 +337,8 @@ def download_and_verify_asset(
             pass
         raise UpdateError(f"Download failed for {safe_name}: {exc}") from exc
 
+    if stage_callback:
+        stage_callback("verifying")
     actual = hasher.hexdigest().lower()
     if not hmac.compare_digest(actual, digest):
         try:
@@ -336,6 +350,8 @@ def download_and_verify_asset(
         )
 
     os.replace(part, target)
+    if stage_callback:
+        stage_callback("verified")
     return target
 
 

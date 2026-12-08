@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "tripwire-os"
-version = "1.1.2"
+version = "1.2.0"
 description = "Modular laptop intrusion detection and physical boot hardening suite with external vault support."
 readme = "README.md"
 requires-python = ">=3.10"

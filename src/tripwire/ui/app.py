@@ -1,4 +1,4 @@
-"""Practical Tkinter control center for the TripWire agent, vault, rules, hardening, and updates."""
+"""Modern Tkinter control center for TripWire OS: agent, vault, rules, hardening, and updates."""
 
 from __future__ import annotations
 
@@ -10,13 +10,14 @@ import signal
 import subprocess
 import sys
 import threading
+import time
 import tkinter as tk
 import webbrowser
 from datetime import datetime
 from importlib import resources
 from pathlib import Path
 from tkinter import filedialog, messagebox, ttk
-from typing import Any
+from typing import Any, Callable
 
 from .. import __version__
 from ..config import AppConfig, default_state_dir, load_config, save_config
@@ -25,6 +26,7 @@ from ..core.process import clean_pyinstaller_env, hidden_subprocess_kwargs
 from ..core.updater import (
     PAGES_URL,
     RELEASES_PAGE_URL,
+    ReleaseAsset,
     UpdateCheckResult,
     UpdateError,
     apply_update,
@@ -79,6 +81,25 @@ CAPTURE_TRIGGER_CHOICES: list[tuple[str, str]] = [
     ("LOGIN_SUCCEEDED", "Successful login (LOGIN_SUCCEEDED)"),
     ("USB_STORAGE_CONNECTED", "New USB drive connected (USB_STORAGE_CONNECTED)"),
 ]
+
+NAV_PAGES: list[tuple[str, str, str]] = [
+    ("overview", "Overview", "Live security status, quick setup checklist, and background agent controls"),
+    ("rules", "Rules & Camera", "Choose when TripWire captures photos, quiet hours, and active monitors"),
+    ("storage", "Storage", "Connect your external USB vault and verify drive identity"),
+    ("evidence", "Evidence", "Browse detected login attempts, USB events, and captured photos"),
+    ("protection", "Protection", "Inspect BitLocker, TPM, Secure Boot, FileVault, and LUKS readiness"),
+    ("updates", "Updates", "Check GitHub Releases and install SHA-256 verified updates"),
+]
+
+
+def format_bytes_human(num_bytes: int | float) -> str:
+    """Format a byte count into a clean human-readable string."""
+    value = float(max(0, num_bytes))
+    for unit in ("B", "KB", "MB", "GB"):
+        if value < 1024.0 or unit == "GB":
+            return f"{value:.0f} {unit}" if unit == "B" else f"{value:.1f} {unit}"
+        value /= 1024.0
+    return f"{value:.1f} GB"
 
 
 def friendly_event_name(event_type: str) -> str:
@@ -229,14 +250,248 @@ def protection_next_step_text(profile: HostProtectionProfile, can_enable_bitlock
     return "BitLocker is Windows-only. Verify LUKS full-disk encryption and review the manual UEFI/BIOS boot-protection checklist below."
 
 
+class UpdateProgressDialog:
+    """Dedicated modal installer dialog with live progress bar, transfer speed, and SHA-256 verification."""
+
+    def __init__(
+        self,
+        parent: tk.Tk,
+        release: UpdateCheckResult,
+        asset: ReleaseAsset,
+        on_restart: Callable[[], None],
+    ) -> None:
+        self.parent = parent
+        self.release = release
+        self.asset = asset
+        self.on_restart = on_restart
+        self._started_at = time.monotonic()
+        self._last_ui_update = 0.0
+        self._countdown_after_id: str | None = None
+        self._countdown_seconds = 4
+        self._finished = False
+
+        self.win = tk.Toplevel(parent)
+        self.win.title(f"Updating TripWire OS to {release.tag_name}")
+        self.win.geometry("540x360")
+        self.win.resizable(False, False)
+        self.win.configure(bg="#ffffff")
+        self.win.transient(parent)
+        self.win.grab_set()
+        self.win.protocol("WM_DELETE_WINDOW", self._on_close_attempt)
+        self._center_on_parent()
+
+        header = tk.Frame(self.win, bg="#0f172a", padx=20, pady=16)
+        header.pack(fill="x")
+        tk.Label(
+            header,
+            text=f"Updating TripWire OS to {release.tag_name}",
+            bg="#0f172a",
+            fg="#ffffff",
+            font=("Segoe UI", 13, "bold"),
+        ).pack(anchor="w")
+        size_hint = f" ({format_bytes_human(asset.size)})" if asset.size else ""
+        tk.Label(
+            header,
+            text=f"{asset.name}{size_hint}",
+            bg="#0f172a",
+            fg="#94a3b8",
+            font=("Segoe UI", 9),
+        ).pack(anchor="w", pady=(2, 0))
+
+        body = tk.Frame(self.win, bg="#ffffff", padx=22, pady=18)
+        body.pack(fill="both", expand=True)
+
+        steps_row = tk.Frame(body, bg="#ffffff")
+        steps_row.pack(fill="x", pady=(0, 16))
+        self._step_labels: dict[str, tk.Label] = {}
+        for idx, (key, title) in enumerate([
+            ("download", "1. Download"),
+            ("verify", "2. Verify SHA-256"),
+            ("apply", "3. Install & Restart"),
+        ]):
+            lbl = tk.Label(
+                steps_row,
+                text=title,
+                bg="#f1f5f9",
+                fg="#64748b",
+                font=("Segoe UI", 9, "bold"),
+                padx=10,
+                pady=6,
+            )
+            lbl.pack(side="left", fill="x", expand=True, padx=(0 if idx == 0 else 6, 0))
+            self._step_labels[key] = lbl
+
+        self.status_var = tk.StringVar(value="Connecting to GitHub Releases...")
+        tk.Label(
+            body,
+            textvariable=self.status_var,
+            bg="#ffffff",
+            fg="#0f172a",
+            font=("Segoe UI", 10, "bold"),
+            anchor="w",
+        ).pack(fill="x", pady=(0, 8))
+
+        self.progress = ttk.Progressbar(body, mode="determinate", maximum=100.0, value=0.0, style="Update.Horizontal.TProgressbar")
+        self.progress.pack(fill="x", pady=(0, 8))
+
+        metrics = tk.Frame(body, bg="#ffffff")
+        metrics.pack(fill="x", pady=(0, 14))
+        self.bytes_var = tk.StringVar(value="Preparing download...")
+        self.speed_var = tk.StringVar(value="")
+        tk.Label(metrics, textvariable=self.bytes_var, bg="#ffffff", fg="#475569", font=("Segoe UI", 9)).pack(side="left")
+        tk.Label(metrics, textvariable=self.speed_var, bg="#ffffff", fg="#0369a1", font=("Segoe UI", 9, "bold")).pack(side="right")
+
+        sha_box = tk.Frame(body, bg="#f8fafc", highlightbackground="#e2e8f0", highlightthickness=1, padx=12, pady=10)
+        sha_box.pack(fill="x", pady=(0, 16))
+        self.sha_status_var = tk.StringVar(value="SHA-256 Checksum: Waiting for download...")
+        self.sha_status_lbl = tk.Label(
+            sha_box,
+            textvariable=self.sha_status_var,
+            bg="#f8fafc",
+            fg="#475569",
+            font=("Segoe UI", 9, "bold"),
+            anchor="w",
+        )
+        self.sha_status_lbl.pack(fill="x")
+        short_sha = asset.sha256 or "missing"
+        tk.Label(
+            sha_box,
+            text=short_sha,
+            bg="#f8fafc",
+            fg="#64748b",
+            font=("Consolas", 8),
+            anchor="w",
+        ).pack(fill="x", pady=(2, 0))
+
+        footer = tk.Frame(body, bg="#ffffff")
+        footer.pack(fill="x", side="bottom")
+        self.action_button = ttk.Button(footer, text="Downloading...", state="disabled")
+        self.action_button.pack(side="right")
+
+    def _center_on_parent(self) -> None:
+        self.win.update_idletasks()
+        px = self.parent.winfo_rootx() + (self.parent.winfo_width() - 540) // 2
+        py = self.parent.winfo_rooty() + (self.parent.winfo_height() - 360) // 2
+        self.win.geometry(f"540x360+{max(40, px)}+{max(40, py)}")
+
+    def _on_close_attempt(self) -> None:
+        if self._finished:
+            self.win.destroy()
+
+    def _set_step(self, key: str, state: str) -> None:
+        lbl = self._step_labels.get(key)
+        if not lbl:
+            return
+        if state == "active":
+            lbl.configure(bg="#e0f2fe", fg="#0369a1")
+        elif state == "done":
+            lbl.configure(bg="#dcfce7", fg="#166534")
+        elif state == "error":
+            lbl.configure(bg="#fee2e2", fg="#b91c1c")
+        else:
+            lbl.configure(bg="#f1f5f9", fg="#64748b")
+
+    def set_stage(self, stage: str) -> None:
+        if not self.win.winfo_exists():
+            return
+        if stage == "downloading":
+            self._set_step("download", "active")
+            self.status_var.set(f"Downloading {self.asset.name}...")
+        elif stage == "verifying":
+            self._set_step("download", "done")
+            self._set_step("verify", "active")
+            self.progress.configure(value=100.0)
+            self.status_var.set("Verifying SHA-256 cryptographic checksum...")
+            self.sha_status_var.set("SHA-256 Checksum: Verifying file integrity...")
+            self.sha_status_lbl.configure(fg="#0369a1")
+        elif stage == "verified":
+            self._set_step("verify", "done")
+            self._set_step("apply", "active")
+            self.status_var.set("SHA-256 verified! Staging update...")
+            self.sha_status_var.set("SHA-256 Checksum: Verified (exact match)")
+            self.sha_status_lbl.configure(fg="#15803d")
+
+    def update_progress(self, downloaded: int, total: int) -> None:
+        now = time.monotonic()
+        if downloaded < total and now - self._last_ui_update < 0.06:
+            return
+        self._last_ui_update = now
+        if not self.win.winfo_exists():
+            return
+        elapsed = max(0.05, now - self._started_at)
+        speed = downloaded / elapsed
+        if total > 0:
+            pct = min(100.0, (downloaded / total) * 100.0)
+            self.progress.configure(value=pct)
+            self.bytes_var.set(f"{format_bytes_human(downloaded)} / {format_bytes_human(total)} ({pct:.0f}%)")
+        else:
+            self.bytes_var.set(f"{format_bytes_human(downloaded)} downloaded")
+        self.speed_var.set(f"{format_bytes_human(speed)}/s")
+
+    def show_ready_to_restart(self, should_exit: bool, message: str) -> None:
+        if not self.win.winfo_exists():
+            return
+        self._finished = True
+        self._set_step("download", "done")
+        self._set_step("verify", "done")
+        self._set_step("apply", "done")
+        self.progress.configure(value=100.0)
+        self.speed_var.set("Complete")
+        if should_exit:
+            self.status_var.set(f"TripWire OS {self.release.tag_name} is ready! Restarting...")
+            self.bytes_var.set("Your app will close, swap in the verified update, and relaunch.")
+            self.action_button.configure(
+                text=f"Restart Now ({self._countdown_seconds}s)",
+                style="Accent.TButton",
+                state="normal",
+                command=self._trigger_restart,
+            )
+            self._tick_countdown()
+        else:
+            self.status_var.set(f"TripWire OS {self.release.tag_name} installed!")
+            self.bytes_var.set(message)
+            self.action_button.configure(text="Close", style="Accent.TButton", state="normal", command=self.win.destroy)
+
+    def _tick_countdown(self) -> None:
+        if not self.win.winfo_exists():
+            return
+        if self._countdown_seconds <= 0:
+            self._trigger_restart()
+            return
+        self.action_button.configure(text=f"Restart Now ({self._countdown_seconds}s)")
+        self._countdown_seconds -= 1
+        self._countdown_after_id = self.win.after(1000, self._tick_countdown)
+
+    def _trigger_restart(self) -> None:
+        if self._countdown_after_id and self.win.winfo_exists():
+            try:
+                self.win.after_cancel(self._countdown_after_id)
+            except tk.TclError:
+                pass
+        if self.win.winfo_exists():
+            self.win.destroy()
+        self.on_restart()
+
+    def show_error(self, error: str) -> None:
+        if not self.win.winfo_exists():
+            return
+        self._finished = True
+        self._set_step("apply", "error")
+        self.status_var.set("Update could not be completed")
+        self.bytes_var.set(error[:120] + ("..." if len(error) > 120 else ""))
+        self.sha_status_var.set("SHA-256 Checksum: Update halted safely")
+        self.sha_status_lbl.configure(fg="#b91c1c")
+        self.action_button.configure(text="Close", state="normal", command=self.win.destroy)
+
+
 class TripWireApp:
-    """Desktop UI. Camera use and encryption changes are always explicit actions."""
+    """Modern Desktop UI with sidebar navigation and professional SHA-256 update flow."""
 
     TONE_COLORS: dict[str, str] = {
         "ok": "#15803d",
         "warn": "#b45309",
         "bad": "#b91c1c",
-        "neutral": "#102a43",
+        "neutral": "#0f172a",
     }
 
     def __init__(self, root: tk.Tk, config_path: str | Path | None = None) -> None:
@@ -254,14 +509,18 @@ class TripWireApp:
         self._latest_update: UpdateCheckResult | None = None
         self._update_busy = False
         self._candidate_items: list[dict[str, Any]] = []
+        self._pages: dict[str, ttk.Frame] = {}
+        self._nav_buttons: dict[str, tuple[tk.Frame, tk.Frame, tk.Label]] = {}
+        self._current_page = "overview"
 
         self.root.title(f"TripWire OS v{__version__}")
-        self.root.geometry("1120x790")
-        self.root.minsize(920, 650)
+        self.root.geometry("1160x790")
+        self.root.minsize(960, 660)
         self._configure_style()
         self._build_shell()
+        self._show_page("overview")
         self._refresh_all()
-        self.root.after(2000, self._silent_update_check)
+        self.root.after(1800, self._silent_update_check)
         self.root.after(5000, self._periodic_refresh)
         self.root.protocol("WM_DELETE_WINDOW", self._on_close)
 
@@ -271,65 +530,140 @@ class TripWireApp:
             style.theme_use("clam")
         except tk.TclError:
             pass
-        self.root.configure(bg="#f1f5f9")
-        style.configure("TFrame", background="#f1f5f9")
+        self.root.configure(bg="#f8fafc")
+        style.configure("TFrame", background="#f8fafc")
         style.configure("Card.TFrame", background="#ffffff", relief="solid", borderwidth=1)
-        style.configure("TLabel", background="#f1f5f9", foreground="#0f172a", font=("Segoe UI", 10))
-        style.configure("Title.TLabel", font=("Segoe UI", 20, "bold"), foreground="#0f172a")
+        style.configure("TLabel", background="#f8fafc", foreground="#0f172a", font=("Segoe UI", 10))
         style.configure("Sub.TLabel", foreground="#475569", font=("Segoe UI", 9))
-        style.configure("CardTitle.TLabel", background="#ffffff", foreground="#475569", font=("Segoe UI", 8, "bold"))
+        style.configure("CardTitle.TLabel", background="#ffffff", foreground="#64748b", font=("Segoe UI", 8, "bold"))
         style.configure("CardValue.TLabel", background="#ffffff", foreground="#0f172a", font=("Segoe UI", 12, "bold"))
-        style.configure("Banner.TLabel", background="#e0f2fe", foreground="#075985", font=("Segoe UI", 9, "bold"), padding=(10, 6))
-        style.configure("TButton", padding=(10, 6), font=("Segoe UI", 9))
+        style.configure("TButton", padding=(11, 6), font=("Segoe UI", 9))
         style.configure("Accent.TButton", background="#0284c7", foreground="#ffffff", font=("Segoe UI", 9, "bold"))
-        style.map("Accent.TButton", background=[("active", "#0369a1")])
+        style.map("Accent.TButton", background=[("active", "#0369a1"), ("disabled", "#cbd5e1")])
         style.configure("UpdatePill.TButton", background="#15803d", foreground="#ffffff", font=("Segoe UI", 9, "bold"))
         style.map("UpdatePill.TButton", background=[("active", "#166534")])
-        style.configure("Treeview", rowheight=27, font=("Segoe UI", 9), background="#ffffff", fieldbackground="#ffffff")
-        style.configure("Treeview.Heading", font=("Segoe UI", 9, "bold"))
-        style.configure("TNotebook", background="#f1f5f9", borderwidth=0)
-        style.configure("TNotebook.Tab", padding=(16, 9), font=("Segoe UI", 9, "bold"))
-        style.configure("TLabelframe", background="#f1f5f9")
-        style.configure("TLabelframe.Label", background="#f1f5f9", font=("Segoe UI", 10, "bold"), foreground="#0369a1")
+        style.configure("Update.Horizontal.TProgressbar", troughcolor="#e2e8f0", background="#0284c7", thickness=14)
+        style.configure("Treeview", rowheight=28, font=("Segoe UI", 9), background="#ffffff", fieldbackground="#ffffff")
+        style.configure("Treeview.Heading", font=("Segoe UI", 9, "bold"), background="#f1f5f9", foreground="#334155")
+        style.configure("TLabelframe", background="#f8fafc", borderwidth=1, relief="solid")
+        style.configure("TLabelframe.Label", background="#f8fafc", font=("Segoe UI", 10, "bold"), foreground="#0f172a")
 
     def _build_shell(self) -> None:
-        header = ttk.Frame(self.root, padding=(22, 16, 22, 8))
-        header.pack(fill="x")
-        brand = ttk.Frame(header)
-        brand.pack(side="left", fill="x", expand=True)
-        ttk.Label(brand, text="TripWire OS", style="Title.TLabel").pack(anchor="w")
-        ttk.Label(
-            brand,
-            text="Laptop intrusion detection, external evidence vault, and physical boot hardening",
-            style="Sub.TLabel",
-        ).pack(anchor="w", pady=(2, 0))
+        shell = tk.Frame(self.root, bg="#f8fafc")
+        shell.pack(fill="both", expand=True)
 
-        right_header = ttk.Frame(header)
-        right_header.pack(side="right", anchor="e")
+        # Left dark navigation sidebar
+        sidebar = tk.Frame(shell, bg="#0f172a", width=224)
+        sidebar.pack(side="left", fill="y")
+        sidebar.pack_propagate(False)
+
+        brand_box = tk.Frame(sidebar, bg="#0f172a", padx=18, pady=20)
+        brand_box.pack(fill="x")
+        badge = tk.Canvas(brand_box, width=34, height=34, bg="#0f172a", highlightthickness=0)
+        badge.create_polygon(17, 2, 31, 7, 29, 22, 17, 32, 5, 22, 3, 7, fill="#0284c7", outline="#38bdf8", width=1)
+        badge.create_text(17, 17, text="TW", fill="#ffffff", font=("Segoe UI", 9, "bold"))
+        badge.pack(side="left", padx=(0, 10))
+
+        brand_text = tk.Frame(brand_box, bg="#0f172a")
+        brand_text.pack(side="left", fill="x")
+        tk.Label(brand_text, text="TripWire OS", bg="#0f172a", fg="#ffffff", font=("Segoe UI", 13, "bold")).pack(anchor="w")
+        tk.Label(brand_text, text=f"v{__version__}", bg="#0f172a", fg="#38bdf8", font=("Segoe UI", 8, "bold")).pack(anchor="w")
+
+        tk.Frame(sidebar, bg="#1e293b", height=1).pack(fill="x", padx=14, pady=(0, 12))
+
+        nav_container = tk.Frame(sidebar, bg="#0f172a")
+        nav_container.pack(fill="both", expand=True)
+
+        for key, title, _subtitle in NAV_PAGES:
+            row = tk.Frame(nav_container, bg="#0f172a", cursor="hand2")
+            row.pack(fill="x", padx=10, pady=2)
+            accent = tk.Frame(row, bg="#0f172a", width=4)
+            accent.pack(side="left", fill="y")
+            lbl = tk.Label(
+                row,
+                text=title,
+                bg="#0f172a",
+                fg="#cbd5e1",
+                font=("Segoe UI", 10),
+                anchor="w",
+                padx=12,
+                pady=10,
+                cursor="hand2",
+            )
+            lbl.pack(side="left", fill="x", expand=True)
+            for widget in (row, accent, lbl):
+                widget.bind("<Button-1>", lambda _e, page_key=key: self._show_page(page_key))
+                widget.bind("<Enter>", lambda _e, page_key=key: self._on_nav_hover(page_key, True))
+                widget.bind("<Leave>", lambda _e, page_key=key: self._on_nav_hover(page_key, False))
+            self._nav_buttons[key] = (row, accent, lbl)
+
+        sidebar_footer = tk.Frame(sidebar, bg="#1e293b", padx=14, pady=12)
+        sidebar_footer.pack(fill="x", side="bottom")
+        self.sidebar_status_var = tk.StringVar(value="Checking system...")
+        tk.Label(
+            sidebar_footer,
+            textvariable=self.sidebar_status_var,
+            bg="#1e293b",
+            fg="#e2e8f0",
+            font=("Segoe UI", 8),
+            wraplength=190,
+            justify="left",
+            anchor="w",
+        ).pack(fill="x")
+        hub_link = tk.Label(
+            sidebar_footer,
+            text="Open Releases Hub ->",
+            bg="#1e293b",
+            fg="#38bdf8",
+            font=("Segoe UI", 8, "bold"),
+            cursor="hand2",
+            anchor="w",
+        )
+        hub_link.pack(fill="x", pady=(6, 0))
+        hub_link.bind("<Button-1>", lambda _e: webbrowser.open(PAGES_URL))
+
+        # Right main area: crisp white header + swappable page stack
+        main_col = tk.Frame(shell, bg="#f8fafc")
+        main_col.pack(side="left", fill="both", expand=True)
+
+        topbar = tk.Frame(main_col, bg="#ffffff", padx=24, pady=14)
+        topbar.pack(fill="x")
+        title_col = tk.Frame(topbar, bg="#ffffff")
+        title_col.pack(side="left", fill="x", expand=True)
+        self.page_title_var = tk.StringVar(value="Overview")
+        self.page_subtitle_var = tk.StringVar(value="")
+        tk.Label(title_col, textvariable=self.page_title_var, bg="#ffffff", fg="#0f172a", font=("Segoe UI", 16, "bold")).pack(anchor="w")
+        tk.Label(title_col, textvariable=self.page_subtitle_var, bg="#ffffff", fg="#64748b", font=("Segoe UI", 9)).pack(anchor="w", pady=(1, 0))
+
+        right_bar = tk.Frame(topbar, bg="#ffffff")
+        right_bar.pack(side="right", anchor="e")
         self.update_banner_button = ttk.Button(
-            right_header,
+            right_bar,
             text="Update available",
             style="UpdatePill.TButton",
-            command=lambda: self.notebook.select(self.updates_tab),
+            command=lambda: self._show_page("updates"),
         )
         self.top_status = tk.StringVar(value="Checking laptop and USB vault...")
-        ttk.Label(right_header, textvariable=self.top_status, font=("Segoe UI", 9, "bold"), foreground="#0369a1").pack(side="right", padx=(10, 0))
+        tk.Label(right_bar, textvariable=self.top_status, bg="#f1f5f9", fg="#0369a1", font=("Segoe UI", 8, "bold"), padx=10, pady=5).pack(side="right", padx=(10, 0))
 
-        self.notebook = ttk.Notebook(self.root)
-        self.notebook.pack(fill="both", expand=True, padx=18, pady=(6, 16))
-        self.overview_tab = ttk.Frame(self.notebook, padding=16)
-        self.rules_tab = ttk.Frame(self.notebook, padding=16)
-        self.storage_tab = ttk.Frame(self.notebook, padding=16)
-        self.evidence_tab = ttk.Frame(self.notebook, padding=14)
-        self.protection_tab = ttk.Frame(self.notebook, padding=16)
-        self.updates_tab = ttk.Frame(self.notebook, padding=16)
+        tk.Frame(main_col, bg="#e2e8f0", height=1).pack(fill="x")
 
-        self.notebook.add(self.overview_tab, text="Overview")
-        self.notebook.add(self.rules_tab, text="Rules & Camera")
-        self.notebook.add(self.storage_tab, text="Storage")
-        self.notebook.add(self.evidence_tab, text="Evidence")
-        self.notebook.add(self.protection_tab, text="Protection")
-        self.notebook.add(self.updates_tab, text="Updates")
+        self.page_stack = ttk.Frame(main_col, padding=(20, 16, 20, 16))
+        self.page_stack.pack(fill="both", expand=True)
+        self.page_stack.grid_rowconfigure(0, weight=1)
+        self.page_stack.grid_columnconfigure(0, weight=1)
+
+        for key, _title, _subtitle in NAV_PAGES:
+            frame = ttk.Frame(self.page_stack)
+            frame.grid(row=0, column=0, sticky="nsew")
+            self._pages[key] = frame
+
+        self.overview_tab = self._pages["overview"]
+        self.rules_tab = self._pages["rules"]
+        self.storage_tab = self._pages["storage"]
+        self.evidence_tab = self._pages["evidence"]
+        self.protection_tab = self._pages["protection"]
+        self.updates_tab = self._pages["updates"]
 
         self._build_overview()
         self._build_rules()
@@ -338,17 +672,44 @@ class TripWireApp:
         self._build_protection()
         self._build_updates()
 
+    def _on_nav_hover(self, key: str, entering: bool) -> None:
+        if key == self._current_page:
+            return
+        row, accent, lbl = self._nav_buttons[key]
+        bg = "#1e293b" if entering else "#0f172a"
+        row.configure(bg=bg)
+        accent.configure(bg=bg)
+        lbl.configure(bg=bg, fg="#ffffff" if entering else "#cbd5e1")
+
+    def _show_page(self, key: str) -> None:
+        if key not in self._pages:
+            return
+        self._current_page = key
+        self._pages[key].tkraise()
+        for page_key, title, subtitle in NAV_PAGES:
+            row, accent, lbl = self._nav_buttons[page_key]
+            if page_key == key:
+                self.page_title_var.set(title)
+                self.page_subtitle_var.set(subtitle)
+                row.configure(bg="#1e293b")
+                accent.configure(bg="#38bdf8")
+                lbl.configure(bg="#1e293b", fg="#ffffff", font=("Segoe UI", 10, "bold"))
+            else:
+                row.configure(bg="#0f172a")
+                accent.configure(bg="#0f172a")
+                lbl.configure(bg="#0f172a", fg="#cbd5e1", font=("Segoe UI", 10))
+
     @staticmethod
     def _card(parent: ttk.Frame, title: str, value_var: tk.StringVar) -> tuple[ttk.Frame, ttk.Label]:
         card = ttk.Frame(parent, style="Card.TFrame", padding=14)
         ttk.Label(card, text=title.upper(), style="CardTitle.TLabel").pack(anchor="w")
-        value_label = ttk.Label(card, textvariable=value_var, style="CardValue.TLabel", wraplength=240)
+        value_label = ttk.Label(card, textvariable=value_var, style="CardValue.TLabel", wraplength=220)
         value_label.pack(anchor="w", pady=(6, 2))
         return card, value_label
 
     def _build_overview(self) -> None:
         cards = ttk.Frame(self.overview_tab)
-        cards.pack(fill="x", pady=(0, 12))
+        cards.pack(fill="x", pady=(0, 14))
         self.agent_card_var = tk.StringVar(value="Stopped")
         self.vault_card_var = tk.StringVar(value="Not set up")
         self.camera_card_var = tk.StringVar(value="Off (safe default)")
@@ -364,21 +725,21 @@ class TripWireApp:
         c4.pack(side="left", fill="both", expand=True, padx=(8, 0))
 
         checklist = ttk.LabelFrame(self.overview_tab, text="Quick Setup Checklist (start here)", padding=14)
-        checklist.pack(fill="x", pady=(0, 12))
+        checklist.pack(fill="x", pady=(0, 14))
         self._step_badges: dict[str, ttk.Label] = {}
         self._step_texts: dict[str, tk.StringVar] = {}
         steps = [
-            ("vault", "1. Connect a USB drive and set up TripWire_Vault", "Open Storage", lambda: self.notebook.select(self.storage_tab)),
-            ("camera", "2. Turn on face capture for wrong password attempts", "Open Rules & Camera", lambda: self.notebook.select(self.rules_tab)),
+            ("vault", "1. Connect a USB drive and set up TripWire_Vault", "Open Storage", lambda: self._show_page("storage")),
+            ("camera", "2. Turn on face capture for wrong password attempts", "Open Rules & Camera", lambda: self._show_page("rules")),
             ("agent", "3. Start the background monitoring agent", "Start Agent", self._start_agent),
-            ("protection", "4. Check disk encryption (BitLocker / FileVault / LUKS)", "Open Protection", lambda: self.notebook.select(self.protection_tab)),
+            ("protection", "4. Check disk encryption (BitLocker / FileVault / LUKS)", "Open Protection", lambda: self._show_page("protection")),
         ]
         for row_idx, (key, default_text, btn_label, callback) in enumerate(steps):
             badge = ttk.Label(checklist, text="TODO", width=7, anchor="center", font=("Segoe UI", 8, "bold"))
-            badge.grid(row=row_idx, column=0, sticky="w", padx=(0, 10), pady=4)
+            badge.grid(row=row_idx, column=0, sticky="w", padx=(0, 10), pady=5)
             text_var = tk.StringVar(value=default_text)
-            ttk.Label(checklist, textvariable=text_var, wraplength=720).grid(row=row_idx, column=1, sticky="w", pady=4)
-            ttk.Button(checklist, text=btn_label, command=callback).grid(row=row_idx, column=2, sticky="e", padx=(10, 0), pady=4)
+            ttk.Label(checklist, textvariable=text_var, wraplength=600).grid(row=row_idx, column=1, sticky="w", pady=5)
+            ttk.Button(checklist, text=btn_label, command=callback).grid(row=row_idx, column=2, sticky="e", padx=(10, 0), pady=5)
             self._step_badges[key] = badge
             self._step_texts[key] = text_var
         checklist.columnconfigure(1, weight=1)
@@ -386,38 +747,30 @@ class TripWireApp:
         agent_box = ttk.LabelFrame(self.overview_tab, text="Background Monitoring Controls", padding=14)
         agent_box.pack(fill="both", expand=True)
         self.agent_status_var = tk.StringVar(value="Agent is stopped.")
-        ttk.Label(agent_box, textvariable=self.agent_status_var, wraplength=960).pack(anchor="w", pady=(0, 10))
+        ttk.Label(agent_box, textvariable=self.agent_status_var, wraplength=840).pack(anchor="w", pady=(0, 10))
         button_row = ttk.Frame(agent_box)
         button_row.pack(anchor="w")
         self.start_button = ttk.Button(button_row, text="Start agent", style="Accent.TButton", command=self._start_agent)
         self.start_button.pack(side="left", padx=(0, 8))
         self.stop_button = ttk.Button(button_row, text="Stop agent", command=self._stop_agent, state="disabled")
-        self.stop_button.pack(side="left", padx=6)
+        self.stop_button.pack(side="left", padx=5)
         self.task_install_button = ttk.Button(button_row, text="Auto-start at sign-in...", command=self._install_task)
-        self.task_install_button.pack(side="left", padx=6)
+        self.task_install_button.pack(side="left", padx=5)
         self.task_verify_button = ttk.Button(button_row, text="Verify auto-start", command=self._verify_task)
-        self.task_verify_button.pack(side="left", padx=6)
+        self.task_verify_button.pack(side="left", padx=5)
         self.task_remove_button = ttk.Button(button_row, text="Remove auto-start...", command=self._remove_task)
-        self.task_remove_button.pack(side="left", padx=6)
-        ttk.Button(button_row, text="Open agent log", command=self._open_agent_log).pack(side="left", padx=6)
+        self.task_remove_button.pack(side="left", padx=5)
+        ttk.Button(button_row, text="Open agent log", command=self._open_agent_log).pack(side="left", padx=5)
         if os.name != "nt":
             for button in (self.task_install_button, self.task_verify_button, self.task_remove_button):
                 button.configure(state="disabled")
 
         self.agent_log_var = tk.StringVar(value="Recent agent status messages will appear here once started.")
-        ttk.Label(agent_box, textvariable=self.agent_log_var, style="Sub.TLabel", wraplength=980, justify="left").pack(anchor="w", pady=(10, 6))
+        ttk.Label(agent_box, textvariable=self.agent_log_var, style="Sub.TLabel", wraplength=840, justify="left").pack(anchor="w", pady=(10, 6))
         self.coverage_var = tk.StringVar(value="")
-        ttk.Label(agent_box, textvariable=self.coverage_var, style="Sub.TLabel", wraplength=980, justify="left").pack(anchor="w", pady=(4, 0))
+        ttk.Label(agent_box, textvariable=self.coverage_var, style="Sub.TLabel", wraplength=840, justify="left").pack(anchor="w", pady=(4, 0))
 
     def _build_rules(self) -> None:
-        intro = ttk.Label(
-            self.rules_tab,
-            text="Control when TripWire takes a webcam photo, which events it monitors, and how often it alerts. Webcam capture stays off until you explicitly turn it on.",
-            style="Sub.TLabel",
-            wraplength=980,
-        )
-        intro.pack(anchor="w", pady=(0, 12))
-
         cam_box = ttk.LabelFrame(self.rules_tab, text="Webcam Capture Rules", padding=14)
         cam_box.pack(fill="x", pady=(0, 12))
         self.camera_enabled_var = tk.BooleanVar(value=self.config.camera.enabled)
@@ -480,7 +833,7 @@ class TripWireApp:
         burst_row = ttk.Frame(timing_box)
         burst_row.grid(row=3, column=1, sticky="w", padx=(10, 0), pady=4)
         ttk.Entry(burst_row, textvariable=self.burst_window_var, width=10).pack(side="left")
-        ttk.Label(burst_row, text="  (Set to 0 to log every single attempt separately)", style="Sub.TLabel").pack(side="left")
+        ttk.Label(burst_row, text="  (Set to 0 to log every attempt separately)", style="Sub.TLabel").pack(side="left")
 
         self.mon_win_sec_var = tk.BooleanVar(value=self.config.monitors.windows_security)
         self.mon_win_usb_var = tk.BooleanVar(value=self.config.monitors.windows_usb_storage)
@@ -508,20 +861,12 @@ class TripWireApp:
         ttk.Label(save_row, textvariable=self.rules_status_var, style="Sub.TLabel").pack(side="left", padx=(12, 0))
 
     def _build_storage(self) -> None:
-        intro = ttk.Label(
-            self.storage_tab,
-            text="Plug in a USB flash drive or external SSD, choose it below, and click 'Use Selected Drive & Set Up Vault'. TripWire locks onto that drive's identity so evidence is never silently written to the wrong disk.",
-            style="Sub.TLabel",
-            wraplength=980,
-        )
-        intro.pack(anchor="w", pady=(0, 12))
-
         quick_box = ttk.LabelFrame(self.storage_tab, text="1. Quick External Drive Setup (Recommended)", padding=14)
         quick_box.pack(fill="x", pady=(0, 12))
         self.candidate_var = tk.StringVar(value="")
         picker_row = ttk.Frame(quick_box)
         picker_row.pack(fill="x")
-        self.candidate_combo = ttk.Combobox(picker_row, textvariable=self.candidate_var, state="readonly", width=72)
+        self.candidate_combo = ttk.Combobox(picker_row, textvariable=self.candidate_var, state="readonly", width=64)
         self.candidate_combo.pack(side="left", fill="x", expand=True)
         self.candidate_combo.bind("<<ComboboxSelected>>", self._select_candidate)
         ttk.Button(picker_row, text="Rescan drives", command=self._scan_candidates).pack(side="left", padx=(8, 0))
@@ -540,7 +885,7 @@ class TripWireApp:
         status_box = ttk.LabelFrame(self.storage_tab, text="2. Current Vault Status", padding=14)
         status_box.pack(fill="x", pady=(0, 12))
         self.storage_status_var = tk.StringVar(value="Not checked yet.")
-        self.storage_status_label = ttk.Label(status_box, textvariable=self.storage_status_var, wraplength=960, justify="left")
+        self.storage_status_label = ttk.Label(status_box, textvariable=self.storage_status_var, wraplength=840, justify="left")
         self.storage_status_label.pack(anchor="w")
 
         form = ttk.LabelFrame(self.storage_tab, text="3. Advanced Volume Identity (Auto-filled)", padding=14)
@@ -551,7 +896,7 @@ class TripWireApp:
         self.unverified_var = tk.BooleanVar(value=self.config.storage.allow_unverified_mount)
 
         ttk.Label(form, text="Drive root (e.g. E:\\)").grid(row=0, column=0, sticky="w", padx=(0, 8), pady=4)
-        ttk.Entry(form, textvariable=self.mount_path_var, width=62).grid(row=0, column=1, sticky="ew", pady=4)
+        ttk.Entry(form, textvariable=self.mount_path_var, width=54).grid(row=0, column=1, sticky="ew", pady=4)
         ttk.Button(form, text="Browse...", command=self._browse_mount).grid(row=0, column=2, padx=(8, 0), pady=4)
 
         ttk.Label(form, text="Volume label").grid(row=1, column=0, sticky="w", padx=(0, 8), pady=4)
@@ -595,15 +940,15 @@ class TripWireApp:
             filter_row,
             textvariable=self.event_filter_var,
             state="readonly",
-            width=26,
+            width=24,
             values=list(self._filter_map.keys()),
         )
-        self.event_filter.pack(side="left", padx=(6, 14))
+        self.event_filter.pack(side="left", padx=(6, 12))
         self.event_filter.bind("<<ComboboxSelected>>", lambda _event: self._refresh_events())
 
-        ttk.Label(filter_row, text="Date (YYYY-MM-DD):").pack(side="left")
+        ttk.Label(filter_row, text="Date:").pack(side="left")
         self.date_filter_var = tk.StringVar(value="")
-        date_entry = ttk.Entry(filter_row, textvariable=self.date_filter_var, width=13)
+        date_entry = ttk.Entry(filter_row, textvariable=self.date_filter_var, width=12)
         date_entry.pack(side="left", padx=6)
         date_entry.bind("<Return>", lambda _event: self._refresh_events())
         ttk.Button(filter_row, text="Apply", command=self._refresh_events).pack(side="left", padx=3)
@@ -622,7 +967,7 @@ class TripWireApp:
             "camera": "Camera",
             "risk": "Risk Flags",
         }
-        widths = {"timestamp": 175, "event_type": 215, "username": 120, "camera": 165, "risk": 220}
+        widths = {"timestamp": 165, "event_type": 200, "username": 110, "camera": 155, "risk": 200}
         for column in columns:
             self.events_tree.heading(column, text=headings[column])
             self.events_tree.column(column, width=widths[column], stretch=column in {"risk", "event_type"})
@@ -649,7 +994,7 @@ class TripWireApp:
         self.preview_label = ttk.Label(
             content,
             text="Select an event with a photo\nto preview it here.\n(Double-click to open)",
-            width=32,
+            width=30,
             anchor="center",
             justify="center",
             relief="solid",
@@ -668,7 +1013,7 @@ class TripWireApp:
             variable=self.show_raw_json_var,
             command=self._on_select_event,
         ).pack(side="left", padx=8)
-        self.event_count_var = tk.StringVar(value="No events yet. Click 'Send Test Alert' to see how alerts appear.")
+        self.event_count_var = tk.StringVar(value="No events yet. Click 'Send Test Alert' to verify logging.")
         ttk.Label(detail_buttons, textvariable=self.event_count_var, style="Sub.TLabel").pack(side="right")
 
     def _build_protection(self) -> None:
@@ -692,7 +1037,7 @@ class TripWireApp:
         next_box = ttk.LabelFrame(self.protection_tab, text="What This Means & Recommended Next Step", padding=12)
         next_box.pack(fill="x", pady=(0, 12))
         self.protection_next_var = tk.StringVar(value="Running read-only hardware and OS checks...")
-        ttk.Label(next_box, textvariable=self.protection_next_var, wraplength=960, justify="left").pack(anchor="w")
+        ttk.Label(next_box, textvariable=self.protection_next_var, wraplength=840, justify="left").pack(anchor="w")
 
         row = ttk.Frame(self.protection_tab)
         row.pack(fill="x", pady=(0, 10))
@@ -710,21 +1055,13 @@ class TripWireApp:
         self.protection_report.pack(fill="both", expand=True)
 
     def _build_updates(self) -> None:
-        intro = ttk.Label(
-            self.updates_tab,
-            text="Update TripWire OS directly from GitHub Releases. Every downloaded file is strictly verified against its published SHA256SUMS.txt checksum before installation.",
-            style="Sub.TLabel",
-            wraplength=980,
-        )
-        intro.pack(anchor="w", pady=(0, 14))
-
         cards = ttk.Frame(self.updates_tab)
-        cards.pack(fill="x", pady=(0, 12))
+        cards.pack(fill="x", pady=(0, 14))
         self.current_version_var = tk.StringVar(value=f"v{__version__}")
         self.latest_version_var = tk.StringVar(value="Checking...")
         self.install_mode_var = tk.StringVar(value="Standalone app (.exe)" if is_frozen_executable() else "Python package")
         u1, _ = self._card(cards, "Installed Version", self.current_version_var)
-        u2, _ = self._card(cards, "Latest GitHub Release", self.latest_version_var)
+        u2, self.latest_version_lbl = self._card(cards, "Latest GitHub Release", self.latest_version_var)
         u3, _ = self._card(cards, "Install Type", self.install_mode_var)
         u1.pack(side="left", fill="both", expand=True, padx=(0, 8))
         u2.pack(side="left", fill="both", expand=True, padx=4)
@@ -732,17 +1069,23 @@ class TripWireApp:
 
         action_row = ttk.Frame(self.updates_tab)
         action_row.pack(fill="x", pady=(0, 10))
-        self.check_update_button = ttk.Button(action_row, text="Check for updates", style="Accent.TButton", command=self._check_updates)
+        self.check_update_button = ttk.Button(action_row, text="Check for updates", command=self._check_updates)
         self.check_update_button.pack(side="left")
-        self.install_update_button = ttk.Button(action_row, text="Download & install verified update", command=self._install_update, state="disabled")
+        self.install_update_button = ttk.Button(
+            action_row,
+            text="Download & install verified update",
+            style="Accent.TButton",
+            command=self._install_update,
+            state="disabled",
+        )
         self.install_update_button.pack(side="left", padx=8)
         ttk.Button(action_row, text="Open Releases Hub", command=lambda: webbrowser.open(PAGES_URL)).pack(side="right")
         ttk.Button(action_row, text="Open GitHub Releases", command=lambda: webbrowser.open(RELEASES_PAGE_URL)).pack(side="right", padx=(0, 8))
 
-        self.update_status_var = tk.StringVar(value="Click 'Check for updates' to query GitHub Releases and SHA-256 checksums.")
-        ttk.Label(self.updates_tab, textvariable=self.update_status_var, wraplength=980).pack(anchor="w", pady=(0, 10))
+        self.update_status_var = tk.StringVar(value="Checking GitHub Releases and SHA-256 checksums...")
+        ttk.Label(self.updates_tab, textvariable=self.update_status_var, wraplength=840).pack(anchor="w", pady=(0, 10))
 
-        notes_box = ttk.LabelFrame(self.updates_tab, text="Release Details & SHA-256 Verification", padding=12)
+        notes_box = ttk.LabelFrame(self.updates_tab, text="Release Notes & SHA-256 Manifest", padding=12)
         notes_box.pack(fill="both", expand=True)
         self.update_details = tk.Text(notes_box, wrap="word", height=14, state="disabled", font=("Consolas", 9), relief="flat", bg="#ffffff")
         self.update_details.pack(fill="both", expand=True)
@@ -802,6 +1145,7 @@ class TripWireApp:
             if not silent:
                 self._latest_update = None
                 self.latest_version_var.set("Check failed")
+                self._set_card_tone(self.latest_version_lbl, "warn")
                 self.update_status_var.set(error or "Could not check for updates.")
                 self._set_update_details(f"Error: {error}\n\nReleases Hub: {PAGES_URL}\nGitHub Releases: {RELEASES_PAGE_URL}")
             return
@@ -818,7 +1162,7 @@ class TripWireApp:
             "",
         ]
         if asset:
-            lines.append(f"Matched asset: {asset.name}")
+            lines.append(f"Matched asset: {asset.name} ({format_bytes_human(asset.size)})")
             lines.append(f"Asset SHA-256: {asset.sha256 or 'not listed in SHA256SUMS.txt'}")
             lines.append("")
         if result.body.strip():
@@ -827,16 +1171,23 @@ class TripWireApp:
         self._set_update_details("\n".join(lines))
 
         if result.update_available:
-            self.update_banner_button.configure(text=f"Update available: {result.tag_name}")
+            self._set_card_tone(self.latest_version_lbl, "ok")
+            self.update_banner_button.configure(text=f"Update to {result.tag_name}")
             self.update_banner_button.pack(side="left", padx=(0, 8))
             if asset and asset.sha256:
-                self.update_status_var.set(f"Update available: {result.tag_name}. SHA-256 checksum verified in manifest; ready to install.")
+                self.update_status_var.set(f"New release available: {result.tag_name}. SHA-256 checksum found; ready to download and install.")
                 self.install_update_button.configure(state="normal")
             else:
-                self.update_status_var.set(f"Update available: {result.tag_name}. Download manually from the Releases Hub.")
+                self.update_status_var.set(f"New release available: {result.tag_name}. Download manually from the Releases Hub.")
         else:
+            self._set_card_tone(self.latest_version_lbl, "neutral")
             self.update_banner_button.pack_forget()
-            self.update_status_var.set(f"Up to date. You are running v{__version__} (latest release is {result.tag_name}).")
+            self.update_status_var.set(f"You are up to date (v{__version__}).")
+
+    def _finish_update_and_exit(self) -> None:
+        if self.agent_process is not None and self.agent_process.poll() is None:
+            self._stop_agent()
+        self.root.destroy()
 
     def _install_update(self) -> None:
         if self._update_busy or self._latest_update is None:
@@ -846,42 +1197,50 @@ class TripWireApp:
         if asset is None or not asset.sha256:
             messagebox.showwarning("Cannot install automatically", "No SHA-256 verified release asset matched this platform. Open the Releases Hub to download manually.", parent=self.root)
             return
-        if not messagebox.askyesno(
-            "Install verified update",
-            f"Download {asset.name} ({result.tag_name}), verify its SHA-256 checksum, and install it now?\n\nExpected SHA-256:\n{asset.sha256}",
-            parent=self.root,
-        ):
-            return
+
         self._update_busy = True
         self.check_update_button.configure(state="disabled")
         self.install_update_button.configure(state="disabled")
-        self.update_status_var.set(f"Downloading and verifying {asset.name}...")
+        dialog = UpdateProgressDialog(self.root, result, asset, on_restart=self._finish_update_and_exit)
+
+        def on_progress(downloaded: int, total: int) -> None:
+            self.root.after(0, lambda d=downloaded, t=total: dialog.update_progress(d, t))
+
+        def on_stage(stage: str) -> None:
+            self.root.after(0, lambda s=stage: dialog.set_stage(s))
 
         def worker() -> None:
             try:
                 download_dir = self.state_dir / "updates" / result.tag_name
-                verified_file = download_and_verify_asset(asset, download_dir)
+                verified_file = download_and_verify_asset(
+                    asset,
+                    download_dir,
+                    progress_callback=on_progress,
+                    stage_callback=on_stage,
+                )
                 relaunch = ["--config", str(self.config_path)] if self.config_path else []
                 should_exit, message = apply_update(verified_file, relaunch_args=relaunch)
-                self.root.after(0, lambda: self._on_update_install_done(should_exit, message, None))
+                self.root.after(0, lambda: self._on_update_install_done(dialog, should_exit, message, None))
             except UpdateError as exc:
-                self.root.after(0, lambda err=exc: self._on_update_install_done(False, "", str(err)))
+                self.root.after(0, lambda err=exc: self._on_update_install_done(dialog, False, "", str(err)))
 
         threading.Thread(target=worker, daemon=True).start()
 
-    def _on_update_install_done(self, should_exit: bool, message: str, error: str | None) -> None:
+    def _on_update_install_done(
+        self,
+        dialog: UpdateProgressDialog,
+        should_exit: bool,
+        message: str,
+        error: str | None,
+    ) -> None:
         self._update_busy = False
         self.check_update_button.configure(state="normal")
         if error:
             self.update_status_var.set(f"Update failed: {error}")
-            messagebox.showerror("Update failed", error, parent=self.root)
+            dialog.show_error(error)
             return
         self.update_status_var.set(message)
-        messagebox.showinfo("Update ready", message, parent=self.root)
-        if should_exit:
-            if self.agent_process is not None and self.agent_process.poll() is None:
-                self._stop_agent()
-            self.root.destroy()
+        dialog.show_ready_to_restart(should_exit, message)
 
     def _refresh_all(self) -> None:
         self._refresh_storage()
@@ -929,7 +1288,7 @@ class TripWireApp:
             self.config.monitors.linux_external_mounts = bool(self.mon_lin_mnt_var.get())
 
             self._save_config()
-            self.rules_status_var.set("Saved! Restart the agent if it is currently running to apply new monitor timings.")
+            self.rules_status_var.set("Saved! Restart the agent if it is running to apply new timings.")
             self.top_status.set("Rules & camera settings saved")
             self._update_overview()
         except Exception as exc:
@@ -965,7 +1324,11 @@ class TripWireApp:
         if status.available:
             self.top_status.set(f"USB Vault Ready ({status.free_mb:.0f} MB free)" if status.free_mb is not None else "USB Vault Ready")
         else:
-            self.top_status.set("USB Vault not connected (events queue locally)")
+            self.top_status.set("USB Vault not connected")
+
+        agent_state = "Agent running" if running else "Agent stopped"
+        vault_state = "USB vault ready" if status.available else "Local queue active"
+        self.sidebar_status_var.set(f"{agent_state}\n{vault_state}")
 
         system = platform.system()
         triggers_text = ", ".join(friendly_event_name(t) for t in self.config.camera.capture_on) or "None"
@@ -983,7 +1346,7 @@ class TripWireApp:
         elif self.agent_process is not None:
             self.start_button.configure(state="disabled")
             self.stop_button.configure(state="normal")
-            self.agent_status_var.set(f"Agent is running in the background (PID {self.agent_process.pid}).")
+            self.agent_status_var.set(f"Agent is running quietly in the background (PID {self.agent_process.pid}).")
         self._refresh_agent_log()
         self._update_overview()
 
@@ -1201,7 +1564,7 @@ class TripWireApp:
             from PIL import Image, ImageTk  # type: ignore[import-not-found]
 
             image = Image.open(path)
-            image.thumbnail((250, 160))
+            image.thumbnail((240, 155))
             self._preview_image = ImageTk.PhotoImage(image)
             self.preview_label.configure(image=self._preview_image, text="")
         except ImportError:
