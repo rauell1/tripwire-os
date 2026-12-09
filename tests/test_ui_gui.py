@@ -350,7 +350,14 @@ class DesktopAppWindowTests(unittest.TestCase):
             tpm_present=True, tpm_ready=True, lockout_threshold=0, idle_lock_seconds=0, screen_saver_lock_seconds=0,
             accounts_without_password=[], secure_boot=False, kernel_dma_protection=True,
         )
-        self.app._show_page("protection")
+        # Let any check that is already running finish, then hold off new ones,
+        # so the real result cannot replace this test's profile.
+        deadline = time.monotonic() + 30
+        while self.app._protection_busy and time.monotonic() < deadline:
+            self.pump(timeout=0.1)
+        with mock.patch.object(self.app, "_refresh_protection"):
+            self.app._show_page("protection")
+            self.pump(timeout=0.2)
         self.app._render_checklist(profile)
         self.pump(timeout=0.2)
         self.assertIn("/100", self.app.protection_score_var.get())
