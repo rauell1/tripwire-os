@@ -46,7 +46,7 @@ function Finish {
         try {
             $payload = [pscustomobject]@{ finished = (Get-Date).ToUniversalTime().ToString('o'); dry_run = [bool]$DryRun; results = @($results) }
             [IO.File]::WriteAllText($ResultPath, ($payload | ConvertTo-Json -Depth 6), [Text.UTF8Encoding]::new($false))
-        } catch { Write-Warning "Could not write the result file: $($_.Exception.Message)" }
+        } catch { Write-Host "Could not write the result file: $($_.Exception.Message)" -ForegroundColor Red }
     }
     if (-not $NonInteractive) { Read-Host "`nPress Enter to close this window" | Out-Null }
     exit $Code

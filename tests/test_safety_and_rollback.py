@@ -375,6 +375,7 @@ class WindowsRestoreRunTests(unittest.TestCase):
                                   "-NonInteractive", "-ResultPath", str(results)],
                                  capture_output=True, text=True, timeout=180, check=False)
             self.assertEqual(run.returncode, 4, run.stdout + run.stderr)  # the forged entry is refused
+            self.assertTrue(results.exists(), run.stdout + run.stderr)
             outcomes = {item["description"]: item["outcome"] for item in json.loads(results.read_text(encoding="utf-8-sig"))["results"]}
             self.assertEqual(outcomes["test existing"], "undone")
             self.assertEqual(outcomes["test new"], "undone")
