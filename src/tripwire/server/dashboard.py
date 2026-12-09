@@ -73,6 +73,7 @@ DASHBOARD_HTML = """<!DOCTYPE html>
   .badge.offline { color: #fca5a5; border-color: rgba(239,68,68,0.35); background: rgba(239,68,68,0.1); }
   .badge.risk { color: #fde68a; border-color: rgba(245,158,11,0.4); background: rgba(245,158,11,0.15); }
   .row-actions { display: flex; gap: 6px; flex-wrap: wrap; }
+  .row-actions button { white-space: nowrap; overflow-wrap: normal; }
   .toolbar { display: flex; align-items: center; justify-content: space-between; gap: 12px; flex-wrap: wrap; margin-bottom: 12px; }
   .toolbar-left { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; }
   .toolbar select, .toolbar input { width: auto; margin: 0; }
@@ -89,6 +90,17 @@ DASHBOARD_HTML = """<!DOCTYPE html>
   .modal { background: var(--surface); border: 1px solid var(--border); border-radius: var(--radius); padding: 20px; max-width: 520px; width: 100%; }
   .modal img { max-width: 100%; border-radius: 8px; display: block; margin: 0 auto 12px; }
   .hidden { display: none !important; }
+  .pair-code { font-family: ui-monospace, Menlo, Consolas, monospace; font-size: 34px; font-weight: 700; letter-spacing: 4px; text-align: center; padding: 10px; background: #070b16; border: 1px solid var(--border); border-radius: 8px; margin: 6px 0 10px; user-select: all; -webkit-user-select: all; }
+  .qr-box { background: #ffffff; border-radius: 8px; padding: 8px; width: 220px; max-width: 70vw; margin: 8px auto; }
+  .qr-box svg { width: 100%; height: auto; display: block; }
+  .modal { max-height: calc(100vh - 32px); overflow-y: auto; }
+  textarea { width: 100%; min-height: 90px; padding: 9px 12px; border-radius: 8px; border: 1px solid var(--border); background: var(--surface-2); color: var(--text); font: inherit; font-size: 14px; margin-bottom: 12px; resize: vertical; }
+  details summary { cursor: pointer; color: var(--muted); font-size: 13px; margin: 8px 0; }
+  .loc a { color: var(--accent); }
+  .allow-list { display: flex; flex-wrap: wrap; gap: 4px; justify-content: flex-end; }
+  .codes { columns: 2; font-family: ui-monospace, Menlo, Consolas, monospace; font-size: 15px; background: #070b16; border: 1px solid var(--border); border-radius: 8px; padding: 10px 14px; margin: 8px 0; }
+  .link { background: none; border: 0; color: var(--accent); padding: 0; font-weight: 600; cursor: pointer; min-height: 0; }
+  .link:hover { background: none; text-decoration: underline; }
   /* Phones: tables become one card per row, with the column name beside each value. */
   @media (max-width: 720px) {
     header { padding: 10px 14px; flex-wrap: wrap; gap: 8px; position: static; }
@@ -113,7 +125,7 @@ DASHBOARD_HTML = """<!DOCTYPE html>
     table.stack td[colspan]::before { content: none; }
     table.stack td.row-actions { justify-content: stretch; }
     table.stack td.row-actions::before { content: none; }
-    table.stack td.row-actions button { flex: 1; }
+    table.stack td.row-actions button { flex: 1 1 auto; min-width: 30%; }
     .thumb { width: 96px; height: 64px; }
   }
 </style>
@@ -124,6 +136,7 @@ DASHBOARD_HTML = """<!DOCTYPE html>
   <div id="header-user" class="hidden" style="display:flex;align-items:center;gap:12px;">
     <span id="whoami" class="muted"></span>
     <button class="secondary" data-action="refresh">Refresh</button>
+    <button class="secondary" data-action="security">Security</button>
     <button class="secondary" data-action="logout">Sign out</button>
   </div>
 </header>
@@ -141,6 +154,15 @@ DASHBOARD_HTML = """<!DOCTYPE html>
       <div id="setup-code-row" class="hidden">
         <label for="auth-setup-code">Setup code (printed in the server window)</label>
         <input id="auth-setup-code" autocomplete="off" placeholder="One-time code">
+      </div>
+      <div id="code-row" class="hidden">
+        <label for="auth-code">6-digit code from your authenticator app</label>
+        <input id="auth-code" inputmode="numeric" autocomplete="one-time-code" maxlength="8" placeholder="123456">
+        <p class="muted" style="margin-top:-6px;">Lost your phone? <button type="button" class="link" data-action="use-recovery">Use a recovery code</button></p>
+      </div>
+      <div id="recovery-row" class="hidden">
+        <label for="auth-recovery">Recovery code</label>
+        <input id="auth-recovery" autocomplete="off" placeholder="ABCDE-FGHJK">
       </div>
       <button type="submit" style="width:100%;" id="auth-submit">Sign in</button>
     </form>
@@ -164,7 +186,7 @@ DASHBOARD_HTML = """<!DOCTYPE html>
       <table class="stack">
         <thead>
           <tr>
-            <th>Laptop</th><th>Status</th><th>OS &amp; User</th><th>Last Seen</th><th>Remote Lock</th><th>Actions</th>
+            <th>Laptop</th><th>Status</th><th>OS &amp; User</th><th>Last Seen</th><th>Location</th><th>Allowed</th><th>Actions</th>
           </tr>
         </thead>
         <tbody id="devices-body"></tbody>
@@ -219,40 +241,123 @@ DASHBOARD_HTML = """<!DOCTYPE html>
       <div id="enroll-error" class="error-box hidden"></div>
       <div style="display:flex;gap:8px;justify-content:flex-end;">
         <button class="secondary" data-action="close" data-modal="enroll-modal">Cancel</button>
-        <button data-action="submit-enroll">Generate Token</button>
+        <button data-action="submit-enroll">Add laptop</button>
       </div>
     </div>
     <div id="enroll-step-2" class="hidden">
-      <div class="ok-box">Laptop enrolled! Save this one-time token - it will not be shown again.</div>
-      <label>Run this command on the laptop to connect it:</label>
-      <pre id="enroll-cli" class="code"></pre>
-      <p class="muted" style="margin-top:0;">Tip: open this page on the laptop itself to enroll it, then copy and paste. In the TripWire app, Storage &gt; Fleet Server has a "Paste connect command" button.</p>
-      <div style="display:flex;gap:8px;justify-content:flex-end;align-items:center;flex-wrap:wrap;">
-        <span id="copy-note" class="muted hidden" style="margin-right:auto;"></span>
-        <button class="secondary" data-action="copy-cli">Copy Command</button>
+      <div class="ok-box">Laptop added. Now connect it with this pairing code (it works once, for 15 minutes).</div>
+      <div id="pair-code" class="pair-code"></div>
+      <p class="muted" style="margin:0 0 4px;">On the laptop, open the TripWire app, go to <strong>Storage</strong> and press <strong>Pair with code</strong>. Type this server address and the code:</p>
+      <pre id="pair-url" class="code"></pre>
+      <p class="muted" style="margin:8px 0 0;">Or press <strong>Scan QR code</strong> in the app and hold this screen up to the laptop's webcam:</p>
+      <div id="pair-qr" class="qr-box"></div>
+      <details>
+        <summary>Use a terminal instead</summary>
+        <pre id="enroll-cli" class="code"></pre>
+        <div style="display:flex;gap:8px;align-items:center;flex-wrap:wrap;">
+          <span id="copy-note" class="muted hidden" style="margin-right:auto;"></span>
+          <button class="secondary" data-action="copy-cli">Copy Command</button>
+        </div>
+      </details>
+      <div style="display:flex;gap:8px;justify-content:flex-end;margin-top:10px;">
         <button data-action="enroll-done">Done</button>
       </div>
     </div>
   </div>
 </div>
 
-<!-- Remote Lock Modal -->
-<div id="lock-modal" class="modal-backdrop">
+<!-- Remote Command Modal (lock, alarm, message) -->
+<div id="command-modal" class="modal-backdrop">
   <div class="modal">
-    <h2 style="color:#fca5a5;">Remote Lock Laptop</h2>
-    <p class="muted">You are about to remotely lock <strong id="lock-device-name" style="color:var(--text);"></strong>. Confirm with your admin password.</p>
-    <div id="lock-error" class="error-box hidden"></div>
-    <form id="lock-form">
-      <input type="hidden" id="lock-device-id">
-      <label for="lock-reason">Reason (recorded in audit log)</label>
-      <input id="lock-reason" placeholder="Suspected unauthorized access">
-      <label for="lock-password">Admin Password</label>
-      <input id="lock-password" type="password" required placeholder="Enter your password to confirm">
+    <h2 id="command-title" style="color:#fca5a5;">Remote Lock</h2>
+    <p class="muted" id="command-intro"></p>
+    <div id="command-error" class="error-box hidden"></div>
+    <form id="command-form">
+      <input type="hidden" id="command-device-id">
+      <input type="hidden" id="command-type">
+      <div id="command-message-row" class="hidden">
+        <label for="command-message">Message to show on the laptop's screen</label>
+        <textarea id="command-message" maxlength="300">This laptop has been reported lost. Please call the owner to return it.</textarea>
+        <label style="display:flex;align-items:center;gap:6px;margin:-4px 0 12px;cursor:pointer;">
+          <input type="checkbox" id="command-sound" style="width:auto;margin:0;"> Also sound the alarm
+        </label>
+      </div>
+      <div id="command-seconds-row" class="hidden">
+        <label for="command-seconds">How long (seconds, up to 300)</label>
+        <input id="command-seconds" type="number" min="5" max="300" value="60">
+      </div>
+      <label for="command-reason">Reason (kept in the audit log)</label>
+      <input id="command-reason" placeholder="Laptop missing">
+      <label for="command-password">Your admin password</label>
+      <input id="command-password" type="password" required autocomplete="current-password" placeholder="Enter your password to confirm">
       <div style="display:flex;gap:8px;justify-content:flex-end;">
-        <button type="button" class="secondary" data-action="close" data-modal="lock-modal">Cancel</button>
-        <button type="submit" class="danger">Lock Laptop Now</button>
+        <button type="button" class="secondary" data-action="close" data-modal="command-modal">Cancel</button>
+        <button type="submit" class="danger" id="command-submit">Send</button>
       </div>
     </form>
+  </div>
+</div>
+
+<!-- Location History Modal -->
+<div id="location-modal" class="modal-backdrop">
+  <div class="modal">
+    <h2>Where <span id="location-device-name"></span> has been</h2>
+    <p class="muted" style="margin-top:0;">The most recent first. Approximate places come from the laptop's internet connection and can be off by a few kilometres.</p>
+    <div id="location-list"></div>
+    <div style="display:flex;gap:8px;justify-content:flex-end;margin-top:10px;">
+      <button class="secondary" data-action="close" data-modal="location-modal">Close</button>
+    </div>
+  </div>
+</div>
+
+<!-- Security Modal (two-step sign-in) -->
+<div id="security-modal" class="modal-backdrop">
+  <div class="modal">
+    <h2>Two-step sign-in</h2>
+    <div id="security-error" class="error-box hidden"></div>
+    <div id="security-off" class="hidden">
+      <p class="muted" style="margin-top:0;">Ask for a 6-digit code from an authenticator app on your phone (Google Authenticator, Microsoft Authenticator, 2FAS or similar) as well as your password. Someone who learns your password still cannot sign in or lock your laptops.</p>
+      <label for="security-password">Your password, to start</label>
+      <input id="security-password" type="password" autocomplete="current-password">
+      <div style="display:flex;gap:8px;justify-content:flex-end;">
+        <button class="secondary" data-action="close" data-modal="security-modal">Cancel</button>
+        <button data-action="totp-start">Set up</button>
+      </div>
+    </div>
+    <div id="security-setup" class="hidden">
+      <p class="muted" style="margin-top:0;">1. In the authenticator app, add an account and scan this code:</p>
+      <div id="totp-qr" class="qr-box"></div>
+      <p class="muted">Cannot scan? Type this key instead:</p>
+      <pre id="totp-secret" class="code" style="text-align:center;font-size:15px;"></pre>
+      <label for="totp-code">2. Type the 6-digit code the app now shows</label>
+      <input id="totp-code" inputmode="numeric" autocomplete="one-time-code" maxlength="8" placeholder="123456">
+      <div style="display:flex;gap:8px;justify-content:flex-end;">
+        <button class="secondary" data-action="close" data-modal="security-modal">Cancel</button>
+        <button data-action="totp-enable">Turn on</button>
+      </div>
+    </div>
+    <div id="security-codes" class="hidden">
+      <div class="ok-box">Two-step sign-in is on.</div>
+      <p class="muted" style="margin-top:0;">Write these recovery codes down or print them, and keep them away from your phone. Each one signs you in once if the phone is lost. They are not shown again.</p>
+      <div id="recovery-codes" class="codes"></div>
+      <div style="display:flex;gap:8px;justify-content:flex-end;">
+        <button data-action="close" data-modal="security-modal">I have saved them</button>
+      </div>
+    </div>
+    <div id="security-on" class="hidden">
+      <p class="muted" style="margin-top:0;">Two-step sign-in is <strong style="color:var(--success);">on</strong> for this account. If you lose both the phone and the recovery codes, run <code>tripwire server reset-2fa --username NAME</code> on the server computer.</p>
+      <details>
+        <summary>Turn it off</summary>
+        <label for="security-off-password">Your password</label>
+        <input id="security-off-password" type="password" autocomplete="current-password">
+        <label for="security-off-code">A current 6-digit code</label>
+        <input id="security-off-code" inputmode="numeric" maxlength="8">
+        <div style="display:flex;justify-content:flex-end;"><button class="danger" data-action="totp-disable">Turn off</button></div>
+      </details>
+      <div style="display:flex;gap:8px;justify-content:flex-end;margin-top:10px;">
+        <button class="secondary" data-action="close" data-modal="security-modal">Close</button>
+      </div>
+    </div>
   </div>
 </div>
 
@@ -273,6 +378,7 @@ DASHBOARD_HTML = """<!DOCTYPE html>
 """
 
 DASHBOARD_JS = r"""let authMode = 'login';
+let twoStepOn = false;
 let devicesCache = [];
 
 function esc(s) {
@@ -290,8 +396,36 @@ async function api(path, opts = {}) {
     ...opts,
   });
   const data = await res.json().catch(() => ({}));
-  if (!res.ok) throw new Error(data.error || ('Request failed: ' + res.status));
+  if (!res.ok) {
+    const err = new Error(data.error || ('Request failed: ' + res.status));
+    err.data = data;
+    throw err;
+  }
   return data;
+}
+function show(id, visible) { document.getElementById(id).classList.toggle('hidden', !visible); }
+function showError(id, err) {
+  const el = document.getElementById(id);
+  el.textContent = err ? (err.message || String(err)) : '';
+  el.classList.toggle('hidden', !err);
+}
+function mapLink(lat, lon) {
+  const la = Number(lat).toFixed(5), lo = Number(lon).toFixed(5);
+  return `https://www.openstreetmap.org/?mlat=${la}&mlon=${lo}#map=16/${la}/${lo}`;
+}
+function describeLocation(loc) {
+  if (!loc) return '<span class="muted">-</span>';
+  const parts = [];
+  if (loc.place) parts.push(esc(loc.place));
+  if (loc.latitude != null && loc.longitude != null) {
+    const acc = loc.accuracy_m ? ` (within ${Math.round(loc.accuracy_m) >= 1000 ? Math.round(loc.accuracy_m / 1000) + ' km' : Math.round(loc.accuracy_m) + ' m'})` : '';
+    parts.push(`<a href="${mapLink(loc.latitude, loc.longitude)}" target="_blank" rel="noopener noreferrer">Open map</a>${esc(acc)}`);
+  }
+  const net = loc.network || {};
+  if (net.wifi) parts.push('Wi-Fi: ' + esc(net.wifi));
+  if (net.public_ip) parts.push('Internet: ' + esc(net.public_ip));
+  else if (loc.seen_from_ip) parts.push('From: ' + esc(loc.seen_from_ip));
+  return `<div class="loc">${parts.join('<br>') || 'Network only'}<div class="muted">${esc(fmtTime(loc.recorded_at))}</div></div>`;
 }
 function closeModal(id) { document.getElementById(id).classList.remove('open'); }
 
@@ -302,6 +436,7 @@ async function checkSession() {
     document.getElementById('app-view').classList.remove('hidden');
     document.getElementById('header-user').classList.remove('hidden');
     document.getElementById('whoami').textContent = 'Signed in as ' + me.user.username;
+    twoStepOn = !!me.user.two_step;
     await refreshAll();
   } else {
     document.getElementById('app-view').classList.add('hidden');
@@ -325,11 +460,20 @@ async function submitAuth(e) {
   const password = document.getElementById('auth-password').value;
   try {
     await api(authMode === 'setup' ? '/api/auth/setup' : '/api/auth/login', {
-      method: 'POST', body: JSON.stringify({ username, password, setup_code: document.getElementById('auth-setup-code').value.trim() }),
+      method: 'POST', body: JSON.stringify({
+        username, password, setup_code: document.getElementById('auth-setup-code').value.trim(),
+        code: document.getElementById('auth-code').value.trim(),
+        recovery_code: document.getElementById('auth-recovery').value.trim(),
+      }),
     });
-    document.getElementById('auth-password').value = '';
+    ['auth-password', 'auth-code', 'auth-recovery'].forEach(id => { document.getElementById(id).value = ''; });
+    show('code-row', false); show('recovery-row', false);
     await checkSession();
   } catch (err) {
+    if (err.data && err.data.needs_code) {
+      if (document.getElementById('recovery-row').classList.contains('hidden')) show('code-row', true);
+      document.getElementById('auth-code').focus();
+    }
     errEl.textContent = err.message;
     errEl.classList.remove('hidden');
   }
@@ -379,7 +523,7 @@ async function loadDevices() {
 
   const tbody = document.getElementById('devices-body');
   if (!devicesCache.length) {
-    tbody.innerHTML = '<tr><td colspan="6" class="muted">No laptops enrolled yet. Click "+ Enroll Laptop" to connect your first machine.</td></tr>';
+    tbody.innerHTML = '<tr><td colspan="7" class="muted">No laptops enrolled yet. Click "+ Enroll Laptop" to connect your first machine.</td></tr>';
     return;
   }
   tbody.innerHTML = devicesCache.map(d => `
@@ -388,9 +532,19 @@ async function loadDevices() {
       <td><span class="badge ${d.online ? 'online' : 'offline'}">${d.online ? 'Online' : 'Offline'}</span></td>
       <td>${esc(d.os_info || '-')}<div class="muted">${esc(d.username || '')} ${d.last_ip ? '· ' + esc(d.last_ip) : ''}</div></td>
       <td>${esc(fmtTime(d.last_seen_at))}</td>
-      <td><span class="badge ${d.allow_remote_lock ? 'online' : ''}">${d.allow_remote_lock ? 'Enabled' : 'Disabled'}</span></td>
+      <td>${describeLocation(d.location)}</td>
+      <td><div class="allow-list">
+        <span class="badge ${d.allow_remote_lock ? 'online' : ''}">Lock ${d.allow_remote_lock ? 'on' : 'off'}</span>
+        <span class="badge ${d.allow_remote_alarm ? 'online' : ''}">Alarm ${d.allow_remote_alarm ? 'on' : 'off'}</span>
+        <span class="badge ${d.allow_location ? 'online' : ''}">Find ${d.allow_location ? 'on' : 'off'}</span>
+      </div></td>
       <td class="row-actions">
-        <button class="danger" data-action="lock" data-id="${esc(d.device_id)}" data-name="${esc(d.name)}">Remote Lock</button>
+        <button class="danger" data-action="command" data-type="LOCK_WORKSTATION" data-id="${esc(d.device_id)}" data-name="${esc(d.name)}">Lock</button>
+        <button class="danger" data-action="command" data-type="SOUND_ALARM" data-id="${esc(d.device_id)}" data-name="${esc(d.name)}">Alarm</button>
+        <button class="secondary" data-action="command" data-type="SHOW_MESSAGE" data-id="${esc(d.device_id)}" data-name="${esc(d.name)}">Message</button>
+        <button class="secondary" data-action="locate" data-id="${esc(d.device_id)}" data-name="${esc(d.name)}">Locate</button>
+        <button class="secondary" data-action="locations" data-id="${esc(d.device_id)}" data-name="${esc(d.name)}">History</button>
+        <button class="secondary" data-action="pair-again" data-id="${esc(d.device_id)}" data-name="${esc(d.name)}">Pair again</button>
         <button class="secondary" data-action="delete" data-id="${esc(d.device_id)}" data-name="${esc(d.name)}">Remove</button>
       </td>
     </tr>
@@ -459,12 +613,13 @@ async function submitEnroll() {
   errEl.classList.add('hidden');
   try {
     const res = await api('/api/devices/enroll', { method: 'POST', body: JSON.stringify({ name }) });
+    showPairing(res);
     const origin = window.location.origin;
     const host = window.location.hostname;
     const local = host === 'localhost' || host === '127.0.0.1' || host === '[::1]';
     // Plain http to a phone or PC on the home network needs the laptop's consent.
     const httpFlag = (window.location.protocol === 'http:' && !local) ? ' --allow-insecure-http' : '';
-    const cli = `tripwire server connect --url "${origin}" --device-id "${res.device_id}" --token "${res.device_token}" --allow-remote-lock${httpFlag}`;
+    const cli = `tripwire server pair --url "${res.server_url || origin}" --code "${res.pairing_code}" --allow-remote-lock --allow-remote-alarm --share-location${httpFlag}`;
     document.getElementById('enroll-cli').textContent = cli;
     document.getElementById('enroll-step-1').classList.add('hidden');
     document.getElementById('enroll-step-2').classList.remove('hidden');
@@ -496,33 +651,124 @@ function fallbackCopy(text) {
   return ok;
 }
 
-function openLockModal(deviceId, name) {
-  document.getElementById('lock-device-id').value = deviceId;
-  document.getElementById('lock-device-name').textContent = name;
-  document.getElementById('lock-reason').value = '';
-  document.getElementById('lock-password').value = '';
-  document.getElementById('lock-error').classList.add('hidden');
-  document.getElementById('lock-modal').classList.add('open');
+function showPairing(res) {
+  document.getElementById('pair-code').textContent = res.pairing_code || '';
+  document.getElementById('pair-url').textContent = res.server_url || window.location.origin;
+  document.getElementById('pair-qr').innerHTML = res.pair_qr_svg || '';
 }
 
-async function submitRemoteLock(e) {
-  e.preventDefault();
-  const deviceId = document.getElementById('lock-device-id').value;
-  const reason = document.getElementById('lock-reason').value.trim();
-  const password = document.getElementById('lock-password').value;
-  const errEl = document.getElementById('lock-error');
-  errEl.classList.add('hidden');
+async function pairAgain(deviceId, name) {
+  if (!confirm(`Make a new pairing code for "${name}"? When it is used, the laptop's old connection stops working.`)) return;
   try {
-    await api(`/api/devices/${encodeURIComponent(deviceId)}/lock`, {
-      method: 'POST',
-      body: JSON.stringify({ password, reason }),
-    });
-    closeModal('lock-modal');
+    const res = await api(`/api/devices/${encodeURIComponent(deviceId)}/pair`, { method: 'POST', body: '{}' });
+    document.getElementById('enroll-error').classList.add('hidden');
+    show('enroll-step-1', false); show('enroll-step-2', true);
+    showPairing(res);
+    document.getElementById('enroll-cli').textContent = `tripwire server pair --url "${res.server_url}" --code "${res.pairing_code}" --allow-remote-lock --allow-remote-alarm --share-location` +
+      ((window.location.protocol === 'http:' && !['localhost', '127.0.0.1', '[::1]'].includes(window.location.hostname)) ? ' --allow-insecure-http' : '');
+    document.getElementById('enroll-modal').classList.add('open');
+  } catch (err) { alert(err.message); }
+}
+
+const COMMAND_TEXT = {
+  LOCK_WORKSTATION: ['Remote Lock', 'locks the screen of', 'Lock Laptop Now'],
+  SOUND_ALARM: ['Sound Alarm', 'plays a loud alarm (turning the volume up) and shows a full-screen note on', 'Sound Alarm'],
+  SHOW_MESSAGE: ['Show Message', 'shows your message full screen on', 'Show Message'],
+};
+
+function openCommandModal(type, deviceId, name) {
+  const [title, verb, button] = COMMAND_TEXT[type];
+  document.getElementById('command-title').textContent = title;
+  document.getElementById('command-intro').textContent = `This ${verb} "${name}" the next time it checks in (within about 15 seconds when it is online). Confirm with your admin password.`;
+  document.getElementById('command-submit').textContent = button;
+  document.getElementById('command-device-id').value = deviceId;
+  document.getElementById('command-type').value = type;
+  show('command-message-row', type === 'SHOW_MESSAGE');
+  show('command-seconds-row', type !== 'LOCK_WORKSTATION');
+  document.getElementById('command-reason').value = '';
+  document.getElementById('command-password').value = '';
+  showError('command-error', null);
+  document.getElementById('command-modal').classList.add('open');
+}
+
+async function submitCommand(e) {
+  e.preventDefault();
+  const deviceId = document.getElementById('command-device-id').value;
+  const type = document.getElementById('command-type').value;
+  const body = {
+    type, password: document.getElementById('command-password').value,
+    reason: document.getElementById('command-reason').value.trim(),
+    message: document.getElementById('command-message').value.trim(),
+    sound: document.getElementById('command-sound').checked,
+    seconds: Number(document.getElementById('command-seconds').value) || 60,
+  };
+  try {
+    await api(`/api/devices/${encodeURIComponent(deviceId)}/command`, { method: 'POST', body: JSON.stringify(body) });
+    closeModal('command-modal');
     await loadCommands();
-  } catch (err) {
-    errEl.textContent = err.message;
-    errEl.classList.remove('hidden');
-  }
+  } catch (err) { showError('command-error', err); }
+}
+
+async function locateDevice(deviceId, name) {
+  try {
+    await api(`/api/devices/${encodeURIComponent(deviceId)}/command`, { method: 'POST', body: JSON.stringify({ type: 'LOCATE' }) });
+    alert(`Asked "${name}" where it is. When it is online it answers within about 30 seconds; press Refresh to see it.`);
+    await loadCommands();
+  } catch (err) { alert(err.message); }
+}
+
+async function openLocations(deviceId, name) {
+  document.getElementById('location-device-name').textContent = name;
+  const list = document.getElementById('location-list');
+  list.innerHTML = '<p class="muted">Loading...</p>';
+  document.getElementById('location-modal').classList.add('open');
+  try {
+    const data = await api(`/api/devices/${encodeURIComponent(deviceId)}/locations`);
+    const items = data.locations || [];
+    list.innerHTML = items.length ? items.map(loc => `<div class="card" style="padding:10px 12px;margin-bottom:8px;">${describeLocation(loc)}</div>`).join('')
+      : '<p class="muted">No location yet. Turn on Find my laptop in the TripWire app on that laptop (Storage page), then press Locate.</p>';
+  } catch (err) { list.innerHTML = `<div class="error-box">${esc(err.message)}</div>`; }
+}
+
+function openSecurity() {
+  showError('security-error', null);
+  ['security-password', 'totp-code', 'security-off-password', 'security-off-code'].forEach(id => { document.getElementById(id).value = ''; });
+  show('security-off', !twoStepOn); show('security-on', twoStepOn); show('security-setup', false); show('security-codes', false);
+  document.getElementById('security-modal').classList.add('open');
+}
+
+async function totpStart() {
+  try {
+    const res = await api('/api/auth/2fa/start', { method: 'POST', body: JSON.stringify({ password: document.getElementById('security-password').value }) });
+    document.getElementById('totp-qr').innerHTML = res.qr_svg;
+    document.getElementById('totp-secret').textContent = res.secret;
+    showError('security-error', null);
+    show('security-off', false); show('security-setup', true);
+    document.getElementById('totp-code').focus();
+  } catch (err) { showError('security-error', err); }
+}
+
+async function totpEnable() {
+  try {
+    const res = await api('/api/auth/2fa/enable', { method: 'POST', body: JSON.stringify({ code: document.getElementById('totp-code').value.trim() }) });
+    document.getElementById('recovery-codes').innerHTML = res.recovery_codes.map(c => `<div>${esc(c)}</div>`).join('');
+    twoStepOn = true;
+    showError('security-error', null);
+    show('security-setup', false); show('security-codes', true);
+  } catch (err) { showError('security-error', err); }
+}
+
+async function totpDisable() {
+  try {
+    await api('/api/auth/2fa/disable', { method: 'POST', body: JSON.stringify({
+      password: document.getElementById('security-off-password').value,
+      code: document.getElementById('security-off-code').value.trim(),
+      recovery_code: document.getElementById('security-off-code').value.trim().length > 8 ? document.getElementById('security-off-code').value.trim() : '',
+    }) });
+    twoStepOn = false;
+    closeModal('security-modal');
+    alert('Two-step sign-in is off.');
+  } catch (err) { showError('security-error', err); }
 }
 
 async function deleteDevice(deviceId, name) {
@@ -554,13 +800,21 @@ document.addEventListener('click', (ev) => {
     case 'copy-cli': copyEnrollCli(); break;
     case 'enroll-done': closeModal('enroll-modal'); refreshAll(); break;
     case 'close': closeModal(d.modal); break;
-    case 'lock': openLockModal(d.id, d.name); break;
+    case 'command': openCommandModal(d.type, d.id, d.name); break;
+    case 'locate': locateDevice(d.id, d.name); break;
+    case 'locations': openLocations(d.id, d.name); break;
+    case 'pair-again': pairAgain(d.id, d.name); break;
+    case 'security': openSecurity(); break;
+    case 'totp-start': totpStart(); break;
+    case 'totp-enable': totpEnable(); break;
+    case 'totp-disable': totpDisable(); break;
+    case 'use-recovery': show('code-row', false); show('recovery-row', true); document.getElementById('auth-recovery').focus(); break;
     case 'delete': deleteDevice(d.id, d.name); break;
     case 'photo': openPhoto(d.url, d.caption); break;
   }
 });
 document.getElementById('auth-form').addEventListener('submit', submitAuth);
-document.getElementById('lock-form').addEventListener('submit', submitRemoteLock);
+document.getElementById('command-form').addEventListener('submit', submitCommand);
 document.getElementById('filter-device').addEventListener('change', loadEvents);
 document.getElementById('filter-risky').addEventListener('change', loadEvents);
 

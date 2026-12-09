@@ -83,6 +83,10 @@ class ServerSettings:
     # A certificate file to trust for a self-signed https:// server, so
     # certificate checks can stay on.
     ca_file: str | None = None
+    # Let the Fleet Console sound an alarm or show a message on this laptop.
+    allow_remote_alarm: bool = False
+    # Send this laptop's position and Wi-Fi name to the Fleet Server (Find my laptop).
+    share_location: bool = False
 
 
 @dataclass(slots=True)
@@ -101,6 +105,30 @@ class AlertSettings:
     desktop_notifications: bool = True
 
 
+PHONE_ALERT_SERVICES = ("ntfy", "telegram", "email")
+
+
+@dataclass(slots=True)
+class PhoneAlertSettings:
+    # Alerts sent by this laptop straight to the owner's own phone or email,
+    # with no Fleet Server needed. Each person sets up their own.
+    enabled: bool = False
+    service: str = "ntfy"
+    ntfy_server: str = "https://ntfy.sh"
+    ntfy_topic: str | None = None
+    ntfy_token: str | None = None
+    telegram_bot_token: str | None = None
+    telegram_chat_id: str | None = None
+    email_smtp_host: str | None = None
+    email_smtp_port: int = 587
+    email_username: str | None = None
+    email_password: str | None = None
+    email_from: str | None = None
+    email_to: str | None = None
+    include_photo: bool = True
+    max_per_hour: int = 20
+
+
 @dataclass(slots=True)
 class AppConfig:
     version: int = 1
@@ -110,13 +138,14 @@ class AppConfig:
     monitors: MonitorSettings = field(default_factory=MonitorSettings)
     alerts: AlertSettings = field(default_factory=AlertSettings)
     server: ServerSettings = field(default_factory=ServerSettings)
+    phone_alerts: PhoneAlertSettings = field(default_factory=PhoneAlertSettings)
 
     @classmethod
     def from_dict(cls, data: dict[str, Any]) -> "AppConfig":
         """Build a config while rejecting unknown top-level and nested keys."""
         if not isinstance(data, dict):
             raise ConfigError("Configuration root must be a JSON object.")
-        allowed = {"version", "agent", "camera", "storage", "monitors", "alerts", "server"}
+        allowed = {"version", "agent", "camera", "storage", "monitors", "alerts", "server", "phone_alerts"}
         unknown = set(data) - allowed
         if unknown:
             raise ConfigError(f"Unknown configuration key(s): {', '.join(sorted(unknown))}")
@@ -153,6 +182,7 @@ class AppConfig:
                 monitors=section("monitors", MonitorSettings, MonitorSettings()),
                 alerts=section("alerts", AlertSettings, AlertSettings()),
                 server=section("server", ServerSettings, ServerSettings()),
+                phone_alerts=section("phone_alerts", PhoneAlertSettings, PhoneAlertSettings()),
             )
         except (TypeError, ValueError) as exc:
             if isinstance(exc, ConfigError):
@@ -226,7 +256,11 @@ class AppConfig:
                             ("server.upload_images", self.server.upload_images),
                             ("server.allow_remote_lock", self.server.allow_remote_lock),
                             ("server.verify_tls", self.server.verify_tls),
-                            ("server.allow_insecure_http", self.server.allow_insecure_http)):
+                            ("server.allow_insecure_http", self.server.allow_insecure_http),
+                            ("server.allow_remote_alarm", self.server.allow_remote_alarm),
+                            ("server.share_location", self.server.share_location),
+                            ("phone_alerts.enabled", self.phone_alerts.enabled),
+                            ("phone_alerts.include_photo", self.phone_alerts.include_photo)):
             if not isinstance(value, bool):
                 raise ConfigError(f"{name} must be true or false.")
         for name, value in (("storage.local_path", self.storage.local_path),
@@ -236,9 +270,29 @@ class AppConfig:
                             ("server.url", self.server.url),
                             ("server.device_id", self.server.device_id),
                             ("server.device_token", self.server.device_token),
-                            ("server.ca_file", self.server.ca_file)):
+                            ("server.ca_file", self.server.ca_file),
+                            ("phone_alerts.ntfy_topic", self.phone_alerts.ntfy_topic),
+                            ("phone_alerts.ntfy_token", self.phone_alerts.ntfy_token),
+                            ("phone_alerts.telegram_bot_token", self.phone_alerts.telegram_bot_token),
+                            ("phone_alerts.telegram_chat_id", self.phone_alerts.telegram_chat_id),
+                            ("phone_alerts.email_smtp_host", self.phone_alerts.email_smtp_host),
+                            ("phone_alerts.email_username", self.phone_alerts.email_username),
+                            ("phone_alerts.email_password", self.phone_alerts.email_password),
+                            ("phone_alerts.email_from", self.phone_alerts.email_from),
+                            ("phone_alerts.email_to", self.phone_alerts.email_to)):
             if value is not None and not isinstance(value, str):
                 raise ConfigError(f"{name} must be a string or null.")
+        phone = self.phone_alerts
+        if phone.service not in PHONE_ALERT_SERVICES:
+            raise ConfigError(f"phone_alerts.service must be one of: {', '.join(PHONE_ALERT_SERVICES)}.")
+        if not isinstance(phone.ntfy_server, str) or not phone.ntfy_server.strip().startswith(("https://", "http://")):
+            raise ConfigError("phone_alerts.ntfy_server must start with https://.")
+        if type(phone.email_smtp_port) is not int or not 1 <= phone.email_smtp_port <= 65535:
+            raise ConfigError("phone_alerts.email_smtp_port must be a port number.")
+        if type(phone.max_per_hour) is not int or not 1 <= phone.max_per_hour <= 120:
+            raise ConfigError("phone_alerts.max_per_hour must be between 1 and 120.")
+        if phone.ntfy_topic is not None and phone.ntfy_topic and not re.fullmatch(r"[A-Za-z0-9_-]{1,64}", phone.ntfy_topic):
+            raise ConfigError("phone_alerts.ntfy_topic may only use letters, digits, - and _.")
         if self.server.url:
             stripped = self.server.url.strip()
             if not (stripped.startswith("https://") or stripped.startswith("http://")):

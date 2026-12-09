@@ -64,6 +64,7 @@ class TripWireEngine:
         clock: Callable[[], float] = time.monotonic,
         notifier: Callable[[Alert], object] | None = None,
         sync_client: FleetSyncClient | None = None,
+        phone_alerts: object | None = None,
     ) -> None:
         self.config = config
         self.monitors = list(monitors)
@@ -82,6 +83,8 @@ class TripWireEngine:
         # drive plugged in while the screen is locked can be called out.
         self.notifier = notifier
         self.sync_client = sync_client
+        # Alerts sent to the owner's phone (ntfy, Telegram or email); None when off.
+        self.phone_alerts = phone_alerts
         self.screen_locked = False
 
     def poll_once(self) -> tuple[list[TripWireEvent], list[str]]:
@@ -228,16 +231,36 @@ class TripWireEngine:
             self.screen_locked = False
 
     def _alert(self, event: TripWireEvent) -> None:
-        """Show a desktop notification for a risky event seen while the agent runs."""
-        if self.notifier is None or event.timestamp < self.started_at:
+        """Tell the owner about a risky event seen while the agent runs: on screen and on their phone."""
+        if (self.notifier is None and self.phone_alerts is None) or event.timestamp < self.started_at:
             return
         alert = alert_for_event(event, screen_locked=self.screen_locked)
         if alert is None:
             return
-        try:
-            self.notifier(alert)
-        except Exception as exc:  # an alert must never stop the agent
-            self.logger.info("Desktop notification failed: %s", exc)
+        if self.notifier is not None:
+            try:
+                self.notifier(alert)
+            except Exception as exc:  # an alert must never stop the agent
+                self.logger.info("Desktop notification failed: %s", exc)
+        if self.phone_alerts is not None:
+            try:
+                self.phone_alerts.send(alert.title, alert.message, self._alert_photo(event))
+            except Exception as exc:
+                self.logger.info("Phone alert failed: %s", exc)
+
+    def _alert_photo(self, event: TripWireEvent):
+        """The camera photo for this event, if one was taken and it is on disk."""
+        samples = [path for path in event.details.get("capture_paths_sample", []) or [] if isinstance(path, str)]
+        candidates = ([event.file_path] if event.file_path else []) + samples[::-1]  # newest photo first
+        resolve = getattr(self.storage, "resolve_capture", None)
+        for candidate in candidates:
+            try:
+                path = resolve(candidate) if resolve else None
+            except Exception:
+                path = None
+            if path is not None and path.is_file():
+                return path
+        return None
 
     def _flush_due_failed_login_burst(self, *, force: bool = False) -> None:
         """Write a compact summary when a failed-login burst window expires."""

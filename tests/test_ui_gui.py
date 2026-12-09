@@ -418,6 +418,36 @@ class DesktopAppWindowTests(unittest.TestCase):
         self.pump(timeout=0.1)
         dialog._close()
         self.assertFalse(dialog.win.winfo_exists())
+    def test_phone_alerts_section_saves_and_sends_a_test(self) -> None:
+        app = self.app
+        app._show_page("settings")
+        app.phone_enabled_var.set(True)
+        app._new_ntfy_topic()
+        topic = app.phone_vars["ntfy_topic"].get()
+        self.assertTrue(topic.startswith("tripwire-"))
+        self.assertGreater(int(app.phone_qr_canvas.cget("width")), 50)  # the subscribe QR code is drawn
+        self.assertTrue(app._save_phone_alerts())
+        saved = load_config(self.config_path).phone_alerts
+        self.assertTrue(saved.enabled)
+        self.assertEqual((saved.service, saved.ntfy_topic), ("ntfy", topic))
+
+        app.phone_service_var.set("telegram")
+        app._show_phone_service()
+        self.assertTrue(app.phone_forms["telegram"].winfo_ismapped() or app.phone_forms["telegram"].winfo_manager())
+        self.assertEqual(app.phone_forms["ntfy"].winfo_manager(), "")
+        app.phone_vars["email_smtp_port"].set("abc")
+        self.assertFalse(app._save_phone_alerts())
+        self.assertIn("port", app.phone_status_var.get())
+        app.phone_vars["email_smtp_port"].set("587")
+
+        from tripwire.core import phone_alerts
+
+        with mock.patch.object(phone_alerts.PhoneAlertSender, "send_test", return_value=(True, "Sent. Check your phone.")):
+            app.phone_service_var.set("ntfy")
+            app._send_phone_test()
+            self.pump(lambda: "Sent" in app.phone_status_var.get(), timeout=5)
+        self.assertEqual(app.phone_status_var.get(), "Sent. Check your phone.")
+
 
 if __name__ == "__main__":
     unittest.main()

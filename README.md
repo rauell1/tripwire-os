@@ -27,12 +27,13 @@ The background agent handles low-overhead event polling and structured evidence 
   - Verified external vault layout (`TripWire_Vault/`) with JSONL, CSV, and per-event JSON records, plus a local metadata-only fallback queue when the external drive is disconnected.
 - **Desktop Companion App (`TripWire OS`):**
   - **Setup guide:** opens on first launch and walks through the USB vault, webcam photo, auto-start, Start menu and desktop alerts. Reopen it from Settings.
+  - **Phone alerts:** the laptop sends an alert, with the camera photo, straight to the phone you carry through the free ntfy app, a Telegram bot or email. No server is needed, it works wherever the phone is, and each person sets up their own phone in **Settings > Phone alerts**. See [docs/PHONE-ALERTS.md](docs/PHONE-ALERTS.md).
   - **Desktop alerts:** a notification for a wrong password, repeated wrong passwords, a sign-in right after a wrong password, or a USB drive plugged in while the screen is locked (at most one of each kind every 30 seconds). Set `alerts.desktop_notifications` to `false` to turn them off. Windows uses the notification area, macOS `osascript` and Linux `notify-send`.
   - **Overview:** a 14-day activity chart (click a day to see its events), a guided 4-step Quick Setup Checklist (it folds away once everything is done), color-coded status cards, one Start or Stop button for the agent, Windows auto-start at sign-in task controls, a Recent activity list, and automatic startup update notifications.
   - **Rules & Camera:** visual checkboxes for photo capture triggers (`LOGIN_FAILED`, `SESSION_UNLOCKED`, `LOGIN_SUCCEEDED`, `USB_STORAGE_CONNECTED`), webcam device number, off-hours schedule, photo cooldown, local fallback toggle, monitor toggles with a short explanation of each, and one-click webcam testing. Fields are checked as you type, and the Save button shows when there are unsaved changes.
   - **Storage:** one-click "Use Selected Drive & Set Up Vault" workflow for detected USB/external drives, live vault status, write test, and auto-filled volume identity checks (folded away under "Advanced drive identity").
   - **Evidence:** plain-English event names (`Wrong Password Attempt`, `USB Drive Connected`, `Screen Unlocked`), times in your local time zone, rows tinted by risk, search as you type (Ctrl+F), filters by type, day or risky only, photo thumbnails, a full-size photo viewer with Previous and Next, export to CSV or a black and white PDF report for any date range, a "Send Test Alert" verification button, and a human-readable event summary with an optional raw JSON toggle.
-  - **Settings:** theme, accent colour, text size and compact layout, desktop alerts on or off (with a test button), keep running in the notification area on close (Windows), the setup guide, and an About box with Copy diagnostics.
+  - **Settings:** theme, accent colour, text size and compact layout, desktop alerts on or off (with a test button), phone alerts, keep running in the notification area on close (Windows), the setup guide, and an About box with Copy diagnostics.
   - **Protection:** color-coded status cards (OS & Edition, Disk Encryption, TPM, Secure Boot), plain-English next-step guidance, one-click "Relaunch as Administrator" on Windows, guarded BitLocker setup, and manual BIOS/UEFI checklist.
   - **Updates:** check GitHub Releases directly from inside the app, view release notes and SHA-256 checksums, download and strictly verify assets against `SHA256SUMS.txt`, and install updates automatically.
 
@@ -118,9 +119,16 @@ Run a zero-dependency self-hosted server (`SQLite` + built-in Web Dashboard) to 
 #    On a network address it needs HTTPS: give it a certificate, or run it behind an HTTPS proxy with --secure-cookies.
 tripwire server start --host 0.0.0.0 --port 8787 --tls-cert fullchain.pem --tls-key privkey.pem
 
-# 2. On each laptop, connect using the one-time token from the Fleet Console
-tripwire server connect --url "https://tripwire.example.com" --device-id "dev-..." --token "tw_..." --allow-remote-lock
+# 2. In the Fleet Console press "+ Enroll Laptop". It shows a pairing code such as K7QX-M2PW and a QR code.
+#    On the laptop, in the app: Storage > Pair with code (or Scan QR code). Or in a terminal:
+tripwire server pair --url "https://tripwire.example.com" --code K7QX-M2PW --allow-remote-lock --allow-remote-alarm --share-location
 ```
+
+**Pairing code:** works once, for 15 minutes, and gives the laptop its own token. **Pair again** in the Fleet Console makes a new code. The older `tripwire server connect --device-id ... --token ...` still works.
+
+**Two-step sign-in:** press **Security** in the Fleet Console to ask for a 6-digit code from an authenticator app as well as the password. You get 10 one-time recovery codes. If both the phone and the codes are lost, run `tripwire server reset-2fa --username NAME` on the server computer.
+
+**Alarm, message and find my laptop:** **Alarm** plays a loud sound and **Message** shows a full screen message such as a phone number to call, for up to 5 minutes. **Locate** asks a laptop where it is right now (Windows location services, or an approximate place from its internet connection) and **History** shows where it has been, with a map link. Each laptop must allow these itself (`server.allow_remote_alarm` and `server.share_location`, both off by default), and alarm and message ask for the admin password.
 
 **Server on your phone or a home PC:** see [docs/PHONE.md](docs/PHONE.md). The Fleet Console fits a phone screen, the server runs on Android with Termux, and laptops connect over your home network with `--allow-insecure-http` (or over HTTPS with your own certificate and `--ca-file`). In the app, **Storage > Paste connect command** and **Test connection** fill in and check the settings for you.
 
@@ -140,7 +148,10 @@ tripwire vault verify                  # verify SHA-256 tamper-evident hash chai
 tripwire vault prune                   # enforce retention_days and max_captures_mb
 tripwire autostart status|install|uninstall  # manage user-session auto-start (Windows/Linux/macOS)
 tripwire server start                  # run the self-hosted Fleet Server & Web Dashboard
+tripwire server pair --url ... --code XXXX-XXXX [--allow-remote-lock] [--allow-remote-alarm] [--share-location]
 tripwire server connect --url ... --device-id ... --token ... [--allow-remote-lock]
+tripwire server reset-2fa --username NAME  # turn off two-step sign-in (on the server computer)
+tripwire phone-alerts setup-ntfy|setup-telegram|setup-email|status|test|off  # alerts on your phone
 tripwire server disconnect             # disable Fleet Server sync
 tripwire protection-check              # read-only OS/device encryption and boot-protection report
 tripwire changes                       # list every Windows setting TripWire changed

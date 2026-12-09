@@ -154,9 +154,45 @@ class FleetDatabase:
                 );
 
                 CREATE INDEX IF NOT EXISTS idx_commands_device_status ON commands(device_id, status);
+
+                CREATE TABLE IF NOT EXISTS pairing_codes (
+                    code_hash TEXT PRIMARY KEY,
+                    device_id TEXT NOT NULL,
+                    expires_at TEXT NOT NULL,
+                    FOREIGN KEY (device_id) REFERENCES devices(device_id) ON DELETE CASCADE
+                );
+
+                CREATE TABLE IF NOT EXISTS device_locations (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    device_id TEXT NOT NULL,
+                    recorded_at TEXT NOT NULL,
+                    latitude REAL,
+                    longitude REAL,
+                    accuracy_m REAL,
+                    source TEXT,
+                    place TEXT,
+                    network_json TEXT NOT NULL DEFAULT '{}',
+                    seen_from_ip TEXT,
+                    FOREIGN KEY (device_id) REFERENCES devices(device_id) ON DELETE CASCADE
+                );
+
+                CREATE INDEX IF NOT EXISTS idx_locations_device_time ON device_locations(device_id, recorded_at DESC);
                 """
             )
+            # Columns added after v1.7; older databases get them here.
+            self._add_column("users", "totp_secret", "TEXT")
+            self._add_column("users", "totp_pending_secret", "TEXT")
+            self._add_column("users", "totp_last_step", "INTEGER NOT NULL DEFAULT 0")
+            self._add_column("users", "recovery_json", "TEXT NOT NULL DEFAULT '[]'")
+            self._add_column("devices", "allow_remote_alarm", "INTEGER NOT NULL DEFAULT 0")
+            self._add_column("devices", "allow_location", "INTEGER NOT NULL DEFAULT 0")
+            self._add_column("commands", "payload_json", "TEXT NOT NULL DEFAULT '{}'")
             self._conn.commit()
+
+    def _add_column(self, table: str, column: str, declaration: str) -> None:
+        existing = {row["name"] for row in self._conn.execute(f"PRAGMA table_info({table})").fetchall()}
+        if column not in existing:
+            self._conn.execute(f"ALTER TABLE {table} ADD COLUMN {column} {declaration}")
 
     # ---- Users & Sessions ----
 
@@ -287,6 +323,8 @@ class FleetDatabase:
         username: str | None = None,
         agent_version: str | None = None,
         allow_remote_lock: bool = False,
+        allow_remote_alarm: bool = False,
+        allow_location: bool = False,
         last_ip: str | None = None,
         status: dict[str, Any] | None = None,
     ) -> None:
@@ -300,6 +338,8 @@ class FleetDatabase:
                     username = COALESCE(?, username),
                     agent_version = COALESCE(?, agent_version),
                     allow_remote_lock = ?,
+                    allow_remote_alarm = ?,
+                    allow_location = ?,
                     last_seen_at = ?,
                     last_ip = COALESCE(?, last_ip),
                     status_json = ?
@@ -311,6 +351,8 @@ class FleetDatabase:
                     username,
                     agent_version,
                     1 if allow_remote_lock else 0,
+                    1 if allow_remote_alarm else 0,
+                    1 if allow_location else 0,
                     now,
                     last_ip,
                     json.dumps(status or {}, ensure_ascii=False, default=str),
@@ -364,6 +406,8 @@ class FleetDatabase:
             "os_info": row["os_info"],
             "username": row["username"],
             "allow_remote_lock": bool(row["allow_remote_lock"]),
+            "allow_remote_alarm": bool(row["allow_remote_alarm"]) if "allow_remote_alarm" in row.keys() else False,
+            "allow_location": bool(row["allow_location"]) if "allow_location" in row.keys() else False,
             "agent_version": row["agent_version"],
             "last_seen_at": last_seen,
             "last_ip": row["last_ip"],
@@ -377,6 +421,181 @@ class FleetDatabase:
         if "image_count" in keys:
             data["image_count"] = row["image_count"]
         return data
+
+    # ---- Pairing (enroll a laptop with a short code instead of a long token) ----
+
+    PAIRING_LIFETIME = timedelta(minutes=15)
+    _PAIRING_ALPHABET = "ABCDEFGHJKLMNPQRSTUVWXYZ23456789"  # no 0/O or 1/I
+
+    @staticmethod
+    def normalize_pairing_code(code: str) -> str:
+        return "".join(ch for ch in str(code).upper() if ch.isalnum())
+
+    def create_pairing_code(self, device_id: str) -> dict[str, Any]:
+        raw = "".join(secrets.choice(self._PAIRING_ALPHABET) for _ in range(8))
+        expires = _utc_now() + self.PAIRING_LIFETIME
+        with self._lock:
+            self._conn.execute("DELETE FROM pairing_codes WHERE device_id = ? OR expires_at < ?", (device_id, _iso()))
+            self._conn.execute("INSERT INTO pairing_codes (code_hash, device_id, expires_at) VALUES (?, ?, ?)",
+                               (hash_token(raw), device_id, _iso(expires)))
+            self._conn.commit()
+        return {"pairing_code": f"{raw[:4]}-{raw[4:]}", "pairing_expires_at": _iso(expires)}
+
+    def redeem_pairing_code(self, code: str) -> dict[str, Any] | None:
+        """Swap a pairing code (once, before it expires) for the device ID and a fresh token."""
+        clean = self.normalize_pairing_code(code)
+        if len(clean) != 8:
+            return None
+        with self._lock:
+            row = self._conn.execute("SELECT device_id, expires_at FROM pairing_codes WHERE code_hash = ?",
+                                     (hash_token(clean),)).fetchone()
+            if not row:
+                return None
+            self._conn.execute("DELETE FROM pairing_codes WHERE code_hash = ?", (hash_token(clean),))
+            if row["expires_at"] < _iso():
+                self._conn.commit()
+                return None
+            device_token = f"tw_{secrets.token_urlsafe(32)}"
+            cur = self._conn.execute("UPDATE devices SET token_hash = ? WHERE device_id = ?",
+                                     (hash_token(device_token), row["device_id"]))
+            self._conn.commit()
+            if cur.rowcount == 0:
+                return None
+            name = self._conn.execute("SELECT name FROM devices WHERE device_id = ?", (row["device_id"],)).fetchone()
+        return {"device_id": row["device_id"], "device_token": device_token, "name": name["name"] if name else ""}
+
+    # ---- Locations ----
+
+    MAX_LOCATIONS_PER_DEVICE = 50
+
+    def record_location(self, device_id: str, report: dict[str, Any], *, seen_from_ip: str | None) -> None:
+        def number(value: Any, low: float, high: float) -> float | None:
+            try:
+                result = float(value)
+            except (TypeError, ValueError):
+                return None
+            return result if low <= result <= high else None
+
+        network = report.get("network") if isinstance(report.get("network"), dict) else {}
+        clean_network = {str(k)[:40]: str(v)[:120] for k, v in list(network.items())[:12] if v not in (None, "")}
+        with self._lock:
+            self._conn.execute(
+                """
+                INSERT INTO device_locations (device_id, recorded_at, latitude, longitude, accuracy_m, source, place,
+                                              network_json, seen_from_ip)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    device_id,
+                    _iso(),
+                    number(report.get("latitude"), -90, 90),
+                    number(report.get("longitude"), -180, 180),
+                    number(report.get("accuracy_m"), 0, 5_000_000),
+                    str(report.get("source") or "")[:40] or None,
+                    str(report.get("place") or "")[:120] or None,
+                    json.dumps(clean_network, ensure_ascii=False),
+                    seen_from_ip,
+                ),
+            )
+            self._conn.execute(
+                """
+                DELETE FROM device_locations WHERE device_id = ? AND id NOT IN (
+                    SELECT id FROM device_locations WHERE device_id = ? ORDER BY recorded_at DESC, id DESC LIMIT ?)
+                """,
+                (device_id, device_id, self.MAX_LOCATIONS_PER_DEVICE),
+            )
+            self._conn.commit()
+
+    def list_locations(self, device_id: str, limit: int = 20) -> list[dict[str, Any]]:
+        with self._lock:
+            rows = self._conn.execute(
+                "SELECT * FROM device_locations WHERE device_id = ? ORDER BY recorded_at DESC, id DESC LIMIT ?",
+                (device_id, max(1, min(int(limit), self.MAX_LOCATIONS_PER_DEVICE))),
+            ).fetchall()
+        results = []
+        for row in rows:
+            try:
+                network = json.loads(row["network_json"] or "{}")
+            except json.JSONDecodeError:
+                network = {}
+            results.append({
+                "recorded_at": row["recorded_at"], "latitude": row["latitude"], "longitude": row["longitude"],
+                "accuracy_m": row["accuracy_m"], "source": row["source"], "place": row["place"],
+                "network": network, "seen_from_ip": row["seen_from_ip"],
+            })
+        return results
+
+    def latest_locations(self) -> dict[str, dict[str, Any]]:
+        with self._lock:
+            ids = [row["device_id"] for row in self._conn.execute("SELECT DISTINCT device_id FROM device_locations")]
+        return {device_id: items[0] for device_id in ids if (items := self.list_locations(device_id, 1))}
+
+    # ---- Two-step sign-in ----
+
+    def totp_state(self, user_id: str) -> dict[str, Any]:
+        with self._lock:
+            row = self._conn.execute("SELECT totp_secret, totp_pending_secret, totp_last_step, recovery_json "
+                                     "FROM users WHERE id = ?", (user_id,)).fetchone()
+        if not row:
+            return {}
+        try:
+            recovery = json.loads(row["recovery_json"] or "[]")
+        except json.JSONDecodeError:
+            recovery = []
+        return {"secret": row["totp_secret"], "pending": row["totp_pending_secret"],
+                "last_step": int(row["totp_last_step"] or 0), "recovery": recovery}
+
+    def user_by_name(self, username: str) -> dict[str, Any] | None:
+        with self._lock:
+            row = self._conn.execute("SELECT id, username, role, created_at FROM users WHERE username = ?",
+                                     (username.strip(),)).fetchone()
+        return dict(row) if row else None
+
+    def set_totp_pending(self, user_id: str, secret: str | None) -> None:
+        with self._lock:
+            self._conn.execute("UPDATE users SET totp_pending_secret = ? WHERE id = ?", (secret, user_id))
+            self._conn.commit()
+
+    def enable_totp(self, user_id: str, secret: str, step: int, recovery_hashes: list[str]) -> None:
+        with self._lock:
+            self._conn.execute(
+                "UPDATE users SET totp_secret = ?, totp_pending_secret = NULL, totp_last_step = ?, recovery_json = ? "
+                "WHERE id = ?", (secret, step, json.dumps(recovery_hashes), user_id))
+            self._conn.commit()
+
+    def disable_totp(self, user_id: str) -> None:
+        with self._lock:
+            self._conn.execute("UPDATE users SET totp_secret = NULL, totp_pending_secret = NULL, totp_last_step = 0, "
+                               "recovery_json = '[]' WHERE id = ?", (user_id,))
+            self._conn.commit()
+
+    def set_totp_last_step(self, user_id: str, step: int) -> None:
+        with self._lock:
+            self._conn.execute("UPDATE users SET totp_last_step = ? WHERE id = ?", (step, user_id))
+            self._conn.commit()
+
+    def use_recovery_code(self, user_id: str, code: str) -> bool:
+        clean = "".join(ch for ch in code.upper() if ch.isalnum())
+        state = self.totp_state(user_id)
+        hashes = list(state.get("recovery") or [])
+        wanted = hash_token(clean)
+        for stored in hashes:
+            if hmac.compare_digest(stored, wanted):
+                hashes.remove(stored)
+                with self._lock:
+                    self._conn.execute("UPDATE users SET recovery_json = ? WHERE id = ?", (json.dumps(hashes), user_id))
+                    self._conn.commit()
+                return True
+        return False
+
+    def delete_sessions_for(self, user_id: str, keep_token: str | None = None) -> None:
+        with self._lock:
+            if keep_token:
+                self._conn.execute("DELETE FROM sessions WHERE user_id = ? AND token_hash != ?",
+                                   (user_id, hash_token(keep_token)))
+            else:
+                self._conn.execute("DELETE FROM sessions WHERE user_id = ?", (user_id,))
+            self._conn.commit()
 
     # ---- Events & Images ----
 
@@ -522,16 +741,19 @@ class FleetDatabase:
         *,
         issued_by: str,
         reason: str | None = None,
+        payload: dict[str, Any] | None = None,
     ) -> dict[str, Any]:
         command_id = f"cmd-{secrets.token_hex(8)}"
         now = _iso()
         with self._lock:
             self._conn.execute(
                 """
-                INSERT INTO commands (command_id, device_id, command_type, issued_by, reason, status, created_at)
-                VALUES (?, ?, ?, ?, ?, 'pending', ?)
+                INSERT INTO commands (command_id, device_id, command_type, issued_by, reason, status, created_at,
+                                      payload_json)
+                VALUES (?, ?, ?, ?, ?, 'pending', ?, ?)
                 """,
-                (command_id, device_id, command_type.upper(), issued_by, (reason or "").strip() or None, now),
+                (command_id, device_id, command_type.upper(), issued_by, (reason or "").strip() or None, now,
+                 json.dumps(payload or {}, ensure_ascii=False)),
             )
             self._conn.commit()
         return {
@@ -542,6 +764,7 @@ class FleetDatabase:
             "reason": (reason or "").strip() or None,
             "status": "pending",
             "created_at": now,
+            "payload": payload or {},
         }
 
     # A lock command that was not collected within this time is not sent any
@@ -560,14 +783,22 @@ class FleetDatabase:
             self._conn.commit()
             rows = self._conn.execute(
                 """
-                SELECT command_id, command_type, issued_by, reason, created_at
+                SELECT command_id, command_type, issued_by, reason, created_at, payload_json
                 FROM commands
                 WHERE device_id = ? AND status = 'pending'
                 ORDER BY created_at ASC
                 """,
                 (device_id,),
             ).fetchall()
-        return [dict(row) for row in rows]
+        commands = []
+        for row in rows:
+            item = dict(row)
+            try:
+                item["payload"] = json.loads(item.pop("payload_json") or "{}")
+            except json.JSONDecodeError:
+                item["payload"] = {}
+            commands.append(item)
+        return commands
 
     def acknowledge_command(
         self,

@@ -24,13 +24,23 @@ from ..config import ServerSettings
 from ..models import TripWireEvent
 from .remote_lock import lock_workstation
 
+LOCATION_INTERVAL_SECONDS = 15 * 60
+
 
 def parse_connect_command(text: str) -> dict[str, Any] | None:
     """Read the 'tripwire server connect ...' command the Fleet Console shows after enrolling."""
     import shlex
 
     text = (text or "").strip()
-    if "server" not in text or "connect" not in text:
+    if text.startswith("tripwire://pair"):
+        query = urllib.parse.parse_qs(urllib.parse.urlparse(text).query)
+        url = (query.get("url") or [""])[0].strip()
+        code = (query.get("code") or [""])[0].strip()
+        if url.startswith(("http://", "https://")) and code:
+            return {"url": url.rstrip("/"), "pairing_code": code, "device_id": "", "token": "",
+                    "allow_remote_lock": False, "allow_insecure_http": url.startswith("http://")}
+        return None
+    if "server" not in text or ("connect" not in text and "pair" not in text):
         return None
     try:
         words = shlex.split(text.replace("\r", " ").replace("\n", " "))
@@ -41,7 +51,7 @@ def parse_connect_command(text: str) -> dict[str, Any] | None:
     index = 0
     while index < len(words):
         word = words[index]
-        if word in ("--url", "--device-id", "--token") and index + 1 < len(words):
+        if word in ("--url", "--device-id", "--token", "--code") and index + 1 < len(words):
             values[word] = words[index + 1].strip()
             index += 2
             continue
@@ -49,15 +59,20 @@ def parse_connect_command(text: str) -> dict[str, Any] | None:
             flags.add(word)
         index += 1
     url, device_id, token = values.get("--url", ""), values.get("--device-id", ""), values.get("--token", "")
-    if not (url.startswith(("http://", "https://")) and device_id and token):
+    code = values.get("--code", "")
+    if not url.startswith(("http://", "https://")) or not ((device_id and token) or code):
         return None
-    return {
+    result = {
         "url": url.rstrip("/"),
         "device_id": device_id,
         "token": token,
         "allow_remote_lock": "--allow-remote-lock" in flags,
         "allow_insecure_http": "--allow-insecure-http" in flags,
     }
+    if code:
+        result.update({"pairing_code": code, "allow_remote_alarm": "--allow-remote-alarm" in flags,
+                       "share_location": "--share-location" in flags})
+    return result
 
 
 _CGNAT = ipaddress.ip_network("100.64.0.0/10")  # Tailscale and carrier-grade NAT
@@ -104,6 +119,8 @@ class FleetSyncClient:
         logger: logging.Logger | None = None,
         lock_fn: Callable[[], tuple[bool, str]] = lock_workstation,
         clock: Callable[[], float] = time.monotonic,
+        alert_fn: Callable[..., tuple[bool, str]] | None = None,
+        locate_fn: Callable[[], dict[str, Any]] | None = None,
     ) -> None:
         self.settings = settings
         self.state_dir = Path(state_dir).expanduser()
@@ -119,6 +136,18 @@ class FleetSyncClient:
         self._handled_commands: list[str] = []
         self._warned_tls = False
         self._warned_http = False
+        if alert_fn is None:
+            from .remote_alert import launch_remote_alert as alert_fn
+        if locate_fn is None:
+            from .locate import locate as locate_fn
+        self._alert_fn = alert_fn
+        self._locate_fn = locate_fn
+        # Location is read in the background (it can take seconds) and sent
+        # with the next heartbeat.
+        self._location_lock = threading.Lock()
+        self._pending_location: dict[str, Any] | None = None
+        self._last_location_monotonic: float | None = None
+        self._locating = False
 
     @property
     def is_configured(self) -> bool:
@@ -190,19 +219,86 @@ class FleetSyncClient:
             raw = resp.read().decode("utf-8", errors="replace")
             return json.loads(raw) if raw.strip() else {}
 
+    def _heartbeat_body(self, status_info: dict[str, Any] | None = None,
+                        location: dict[str, Any] | None = None) -> dict[str, Any]:
+        body: dict[str, Any] = {
+            "hostname": socket.gethostname(),
+            "os_info": platform.platform(),
+            "username": getpass.getuser(),
+            "agent_version": __version__,
+            "allow_remote_lock": bool(self.settings.allow_remote_lock),
+            "allow_remote_alarm": bool(self.settings.allow_remote_alarm),
+            "allow_location": bool(self.settings.share_location),
+            "status": status_info or {},
+        }
+        if location is not None and self.settings.share_location:
+            body["location"] = location
+        return body
+
+    def _take_location(self) -> dict[str, Any] | None:
+        """A freshly read location to send, starting a background read when one is due."""
+        if not self.settings.share_location:
+            return None
+        with self._location_lock:
+            ready, self._pending_location = self._pending_location, None
+            now = self._clock()
+            due = self._last_location_monotonic is None or now - self._last_location_monotonic >= LOCATION_INTERVAL_SECONDS
+            if due and not self._locating:
+                self._locating = True
+                self._last_location_monotonic = now
+                threading.Thread(target=self._read_location, name="tripwire-locate", daemon=True).start()
+        return ready
+
+    def _read_location(self) -> None:
+        try:
+            report = self._locate_fn()
+        except Exception as exc:  # a location problem must never stop syncing
+            self.logger.debug("Could not read the location: %s", exc)
+            report = None
+        with self._location_lock:
+            if report:
+                self._pending_location = report
+            self._locating = False
+
+    def pair(self, code: str) -> tuple[bool, str]:
+        """Swap a pairing code from the Fleet Console for this laptop's device ID and token."""
+        if not self.settings.url:
+            return False, "Fill in the server address first."
+        try:
+            self.check_transport()
+            data = json.dumps({"code": code}).encode("utf-8")
+            request = urllib.request.Request(f"{self._base_url()}/api/agent/pair", data=data, method="POST",
+                                             headers={"Content-Type": "application/json",
+                                                      "User-Agent": f"TripWireOS/{__version__}"})
+            with urllib.request.urlopen(request, timeout=15, context=self._ssl_context()) as response:
+                answer = json.loads(response.read().decode("utf-8", errors="replace") or "{}")
+        except urllib.error.HTTPError as exc:
+            try:
+                reason = json.loads(exc.read().decode("utf-8", errors="replace")).get("error")
+            except (ValueError, OSError, AttributeError):
+                reason = None
+            if exc.code == 429:
+                return False, reason or "Too many wrong codes. Wait a few minutes and try again."
+            return False, reason or f"The server refused the code ({exc.code})."
+        except (urllib.error.URLError, TimeoutError, OSError) as exc:
+            return False, f"Could not reach the server: {getattr(exc, 'reason', exc)}."
+        except ValueError as exc:
+            return False, str(exc)
+        device_id, token = answer.get("device_id"), answer.get("device_token")
+        if not (isinstance(device_id, str) and isinstance(token, str) and device_id and token):
+            return False, "The server gave an unexpected answer."
+        self.settings.device_id = device_id
+        self.settings.device_token = token
+        self.settings.enabled = True
+        name = answer.get("name") or device_id
+        return True, f"Paired as '{name}'."
+
     def test_connection(self) -> tuple[bool, str]:
         """Send one heartbeat to check the address and token. Pending commands are left for the agent."""
         if not self.is_configured:
             return False, "Fill in the server address, device ID and device token first."
         try:
-            self._post_json("/api/agent/heartbeat", {
-                "hostname": socket.gethostname(),
-                "os_info": platform.platform(),
-                "username": getpass.getuser(),
-                "agent_version": __version__,
-                "allow_remote_lock": bool(self.settings.allow_remote_lock),
-                "status": {},
-            }, timeout=10.0)
+            self._post_json("/api/agent/heartbeat", self._heartbeat_body(), timeout=10.0)
         except urllib.error.HTTPError as exc:
             if exc.code in (401, 403):
                 return False, "The server did not accept this device ID and token. Enroll the laptop again and copy the new command."
@@ -249,17 +345,14 @@ class FleetSyncClient:
         commands_handled = 0
         try:
             uploaded = self._flush_queue(resolve_capture=resolve_capture)
-            hb = self._post_json(
-                "/api/agent/heartbeat",
-                {
-                    "hostname": socket.gethostname(),
-                    "os_info": platform.platform(),
-                    "username": getpass.getuser(),
-                    "agent_version": __version__,
-                    "allow_remote_lock": bool(self.settings.allow_remote_lock),
-                    "status": status_info or {},
-                },
-            )
+            location = self._take_location()
+            try:
+                hb = self._post_json("/api/agent/heartbeat", self._heartbeat_body(status_info, location))
+            except Exception:
+                if location is not None:
+                    with self._location_lock:
+                        self._pending_location = self._pending_location or location
+                raise
             commands = hb.get("commands") if isinstance(hb, dict) else None
             if isinstance(commands, list):
                 for cmd in commands:
@@ -369,6 +462,48 @@ class FleetSyncClient:
                     ack_path,
                     {"status": status, "message": message},
                 )
+            except (urllib.error.URLError, TimeoutError, OSError, ValueError) as exc:
+                self.logger.warning("Failed to acknowledge remote command %s: %s", command_id, exc)
+            return
+
+        if command_type in {"SOUND_ALARM", "SHOW_MESSAGE", "LOCATE"}:
+            payload = cmd.get("payload") if isinstance(cmd.get("payload"), dict) else {}
+            if command_type == "LOCATE":
+                allowed = self.settings.share_location
+                denied_message = "Find my laptop is turned off on this laptop (server.share_location is false)."
+            else:
+                allowed = self.settings.allow_remote_alarm
+                denied_message = "Remote alarm and messages are turned off on this laptop (server.allow_remote_alarm is false)."
+            if not allowed:
+                status, message, audit_type = "denied", denied_message, f"REMOTE_{command_type}_DENIED"
+            else:
+                try:
+                    if command_type == "LOCATE":
+                        report = self._locate_fn()
+                        self._post_json("/api/agent/heartbeat", self._heartbeat_body(location=report))
+                        from .locate import describe
+
+                        ok, message = True, describe(report)
+                    else:
+                        seconds = payload.get("seconds", 60)
+                        ok, message = self._alert_fn(
+                            str(payload.get("message") or ""),
+                            sound=command_type == "SOUND_ALARM" or bool(payload.get("sound")),
+                            seconds=int(seconds) if isinstance(seconds, (int, float)) else 60,
+                        )
+                except Exception as exc:
+                    ok, message = False, f"Could not carry out {command_type}: {exc}"
+                status = "completed" if ok else "failed"
+                audit_type = f"REMOTE_{command_type}" + ("" if ok else "_FAILED")
+            if record_audit_event is not None:
+                record_audit_event(TripWireEvent(
+                    event_type=audit_type,
+                    source="TripWire fleet remote command",
+                    username=getpass.getuser(),
+                    details={"command_id": command_id, "issued_by": issued_by, "reason": reason, "result": message},
+                ))
+            try:
+                self._post_json(ack_path, {"status": status, "message": message})
             except (urllib.error.URLError, TimeoutError, OSError, ValueError) as exc:
                 self.logger.warning("Failed to acknowledge remote command %s: %s", command_id, exc)
             return
