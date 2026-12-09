@@ -211,6 +211,22 @@ class WindowsSwapScriptTests(unittest.TestCase):
         self.assertIn("Start-Process -FilePath $final\n", script)
         self.assertNotIn("Start-ScheduledTask", script)
 
+    def test_frozen_argv_defaults_to_gui_even_with_config_flag(self) -> None:
+        from tripwire.cli import _normalize_frozen_argv
+
+        self.assertEqual(_normalize_frozen_argv([]), ["gui"])
+        self.assertEqual(
+            _normalize_frozen_argv(["--config", "C:\\Users\\alex\\config.json"]),
+            ["--config", "C:\\Users\\alex\\config.json", "gui"],
+        )
+        self.assertEqual(
+            _normalize_frozen_argv(["--config=C:\\Users\\alex\\config.json"]),
+            ["--config=C:\\Users\\alex\\config.json", "gui"],
+        )
+        self.assertEqual(_normalize_frozen_argv(["agent", "--once"]), ["agent", "--once"])
+        self.assertEqual(_normalize_frozen_argv(["--version"]), ["--version"])
+        self.assertEqual(_normalize_frozen_argv(["--help"]), ["--help"])
+
     @unittest.skipUnless(__import__("shutil").which("powershell") or __import__("shutil").which("pwsh"),
                          "PowerShell is not installed")
     def test_script_parses_in_powershell(self) -> None:

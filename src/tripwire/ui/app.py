@@ -797,6 +797,7 @@ class TripWireApp:
         self._export_dialog: tk.Toplevel | None = None
         self._latest_update: UpdateCheckResult | None = None
         self._update_busy = False
+        self._pending_exe_update: tuple[Path, list[str]] | None = None
         self._candidate_items: list[dict[str, str]] = []
         self._pages: dict[str, ttk.Frame] = {}
         self._nav_buttons: dict[str, tuple[tk.Frame, tk.Frame, tk.Canvas, tk.Label]] = {}
@@ -2095,8 +2096,11 @@ class TripWireApp:
             self.update_status_var.set(f"You are up to date (v{__version__}).")
 
     def _finish_update_and_exit(self) -> None:
-        # Stop every agent (including one started by the sign-in task) so the
-        # executable can be swapped and no old-version agent keeps running.
+        # Stop tray icon and every agent (including one started by the sign-in task)
+        # so the executable can be swapped cleanly and no old-version process keeps running.
+        if self._tray is not None:
+            self._tray.stop()
+            self._tray = None
         if self._agent_running():
             try:
                 request_agent_stop(self.state_dir)
@@ -2107,6 +2111,15 @@ class TripWireApp:
                 self.agent_process.wait(timeout=8)
             except subprocess.TimeoutExpired:
                 self.agent_process.terminate()
+        self._close_agent_log_handle()
+        if self._pending_exe_update is not None:
+            verified_file, relaunch = self._pending_exe_update
+            self._pending_exe_update = None
+            try:
+                apply_update(verified_file, relaunch_args=relaunch, restart_agent_task=True)
+            except UpdateError as exc:
+                messagebox.showerror("Update failed", str(exc), parent=self.root)
+                return
         self.root.destroy()
 
     def _install_update(self) -> None:
@@ -2138,8 +2151,15 @@ class TripWireApp:
                     progress_callback=on_progress,
                     stage_callback=on_stage,
                 )
-                relaunch = ["--config", str(self.config_path)] if self.config_path else []
-                should_exit, message = apply_update(verified_file, relaunch_args=relaunch, restart_agent_task=True)
+                relaunch = ["gui", "--config", str(self.config_path)] if self.config_path else ["gui"]
+                if is_frozen_executable() and os.name == "nt" and verified_file.suffix.casefold() == ".exe":
+                    self._pending_exe_update = (verified_file, relaunch)
+                    should_exit = True
+                    message = (
+                        f"Verified {verified_file.name}. TripWire OS will close, swap the executable, and relaunch."
+                    )
+                else:
+                    should_exit, message = apply_update(verified_file, relaunch_args=relaunch, restart_agent_task=True)
                 self.root.after(0, lambda: self._on_update_install_done(dialog, should_exit, message, None))
             except UpdateError as exc:
                 self.root.after(0, lambda err=exc: self._on_update_install_done(dialog, False, "", str(err)))

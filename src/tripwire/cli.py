@@ -374,10 +374,39 @@ def _run_update(args: argparse.Namespace) -> int:
         return 2
 
 
+_KNOWN_COMMANDS = {"init", "agent", "status", "protection-check", "vault", "test-event", "gui", "update"}
+
+
+def _normalize_frozen_argv(argv: list[str]) -> list[str]:
+    """Default a frozen executable to ``gui`` when no subcommand is given.
+
+    Handles both bare double-click launches (``[]``) and legacy update relaunches
+    that pass ``['--config', PATH]`` without the ``gui`` subcommand.
+    """
+    if not argv:
+        return ["gui"]
+    if any(arg in {"-h", "--help", "--version"} for arg in argv):
+        return list(argv)
+    # Walk root flags (--config VALUE or --config=VALUE) to see if a subcommand follows.
+    idx = 0
+    while idx < len(argv):
+        token = argv[idx]
+        if token == "--config":
+            idx += 2
+            continue
+        if token.startswith("--config="):
+            idx += 1
+            continue
+        if token in _KNOWN_COMMANDS:
+            return list(argv)
+        return list(argv)
+    return [*argv, "gui"]
+
+
 def main(argv: list[str] | None = None) -> int:
     effective_argv = list(sys.argv[1:] if argv is None else argv)
-    if not effective_argv and getattr(sys, "frozen", False):
-        effective_argv = ["gui"]
+    if getattr(sys, "frozen", False):
+        effective_argv = _normalize_frozen_argv(effective_argv)
     parser = build_parser()
     args = parser.parse_args(effective_argv)
     try:
