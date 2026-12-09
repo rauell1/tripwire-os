@@ -517,6 +517,30 @@ def create_fleet_server(
     return FleetServer((host, port), db, secure_cookies=secure_cookies, ssl_context=context, setup_code=setup_code)
 
 
+def network_addresses() -> list[str]:
+    """This machine's addresses on the local network, for the 'open it here' hint."""
+    import socket
+
+    found: list[str] = []
+    probe = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+    try:
+        # Connecting a UDP socket sends nothing; it only picks the outgoing interface.
+        probe.connect(("192.0.2.1", 9))
+        found.append(probe.getsockname()[0])
+    except OSError:
+        pass
+    finally:
+        probe.close()
+    try:
+        for info in socket.getaddrinfo(socket.gethostname(), None, socket.AF_INET):
+            address = str(info[4][0])
+            if address not in found and not address.startswith("127."):
+                found.append(address)
+    except OSError:
+        pass
+    return found
+
+
 def run_fleet_server(
     host: str = "127.0.0.1",
     port: int = 8787,
@@ -538,6 +562,10 @@ def run_fleet_server(
     actual_host, actual_port = server.server_address[:2]
     scheme = "https" if tls_cert else "http"
     print(f"TripWire OS Fleet Server listening on {scheme}://{actual_host}:{actual_port}")
+    if str(actual_host) in {"0.0.0.0", "::"}:
+        for address in network_addresses():
+            shown = f"[{address}]" if ":" in address else address
+            print(f"Open it from a phone or laptop on this network: {scheme}://{shown}:{actual_port}")
     print(f"Data directory: {server.db.data_dir}")
     if server.setup_code:
         print(f"First-time setup code: {server.setup_code}")
