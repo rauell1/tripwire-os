@@ -77,6 +77,12 @@ class ServerSettings:
     allow_remote_lock: bool = False
     sync_interval_seconds: int = 15
     verify_tls: bool = True
+    # Plain http:// to a server on your own network (a phone or PC at home,
+    # or a Tailscale address). Never allowed for public internet addresses.
+    allow_insecure_http: bool = False
+    # A certificate file to trust for a self-signed https:// server, so
+    # certificate checks can stay on.
+    ca_file: str | None = None
 
 
 @dataclass(slots=True)
@@ -219,7 +225,8 @@ class AppConfig:
                             ("server.enabled", self.server.enabled),
                             ("server.upload_images", self.server.upload_images),
                             ("server.allow_remote_lock", self.server.allow_remote_lock),
-                            ("server.verify_tls", self.server.verify_tls)):
+                            ("server.verify_tls", self.server.verify_tls),
+                            ("server.allow_insecure_http", self.server.allow_insecure_http)):
             if not isinstance(value, bool):
                 raise ConfigError(f"{name} must be true or false.")
         for name, value in (("storage.local_path", self.storage.local_path),
@@ -228,7 +235,8 @@ class AppConfig:
                             ("storage.expected_uuid", self.storage.expected_uuid),
                             ("server.url", self.server.url),
                             ("server.device_id", self.server.device_id),
-                            ("server.device_token", self.server.device_token)):
+                            ("server.device_token", self.server.device_token),
+                            ("server.ca_file", self.server.ca_file)):
             if value is not None and not isinstance(value, str):
                 raise ConfigError(f"{name} must be a string or null.")
         if self.server.url:

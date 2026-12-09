@@ -24,6 +24,7 @@ from ..core.camera import CameraCapture
 from ..core.instance import agent_is_running, clear_stop_request, read_agent_status, request_agent_stop
 from ..core.assets import asset_path
 from ..core.notify import send_desktop_notification
+from ..core.sync import parse_connect_command
 from ..core.process import clean_pyinstaller_env, hidden_subprocess_kwargs
 from ..core.wintray import TrayIcon, tray_supported
 from ..core.updater import (
@@ -1635,6 +1636,8 @@ class TripWireApp:
         self.server_token_var = tk.StringVar(value=self.config.server.device_token or "")
         self.server_upload_images_var = tk.BooleanVar(value=self.config.server.upload_images)
         self.server_remote_lock_var = tk.BooleanVar(value=self.config.server.allow_remote_lock)
+        self.server_insecure_http_var = tk.BooleanVar(value=self.config.server.allow_insecure_http)
+        self.server_test_var = tk.StringVar(value="")
 
         mode_row = ttk.Frame(mode_box)
         mode_row.pack(fill="x", pady=(0, self.px(6)))
@@ -1666,6 +1669,14 @@ class TripWireApp:
         ttk.Checkbutton(srv_form, text="Allow authorized Fleet Server admins to remotely lock this laptop", variable=self.server_remote_lock_var).grid(
             row=5, column=0, columnspan=2, sticky="w", pady=self.px(2)
         )
+        ttk.Checkbutton(srv_form, text="Allow plain http:// on my home network (a server on a phone or PC at home; never for internet addresses)",
+                        variable=self.server_insecure_http_var).grid(row=6, column=0, columnspan=2, sticky="w", pady=self.px(2))
+        srv_tools = ttk.Frame(srv_form)
+        srv_tools.grid(row=7, column=0, columnspan=2, sticky="w", pady=(self.px(4), 0))
+        ttk.Button(srv_tools, text="Paste connect command", command=self._paste_connect_command).pack(side="left")
+        ttk.Button(srv_tools, text="Test connection", command=self._test_server_connection).pack(side="left", padx=self.px(8))
+        self._auto_wrap(ttk.Label(srv_form, textvariable=self.server_test_var, style="Hint.TLabel", justify="left"), srv_form, margin=8).grid(
+            row=8, column=0, columnspan=2, sticky="w", pady=(self.px(4), 0))
         srv_form.columnconfigure(1, weight=1)
 
         mode_actions = ttk.Frame(mode_box)
@@ -3306,6 +3317,7 @@ class TripWireApp:
             self.config.server.device_token = self.server_token_var.get().strip() or None
             self.config.server.upload_images = bool(self.server_upload_images_var.get())
             self.config.server.allow_remote_lock = bool(self.server_remote_lock_var.get())
+            self.config.server.allow_insecure_http = bool(self.server_insecure_http_var.get())
             self._save_config()
             self._request_refresh()
             messagebox.showinfo(
@@ -3315,6 +3327,57 @@ class TripWireApp:
             )
         except Exception as exc:
             messagebox.showerror("Could not save settings", str(exc), parent=self.root)
+
+    def _paste_connect_command(self) -> None:
+        """Fill the Fleet Server fields from the command the web dashboard shows after enrolling."""
+        try:
+            text = self.root.clipboard_get()
+        except tk.TclError:
+            text = ""
+        parsed = parse_connect_command(text)
+        if not parsed:
+            messagebox.showinfo(
+                "No connect command found",
+                "Copy the command the Fleet Console shows after '+ Enroll Laptop' (it starts with "
+                "'tripwire server connect'), then press this button again.",
+                parent=self.root,
+            )
+            return
+        self.server_enabled_var.set(True)
+        self.server_url_var.set(parsed["url"])
+        self.server_device_id_var.set(parsed["device_id"])
+        self.server_token_var.set(parsed["token"])
+        self.server_remote_lock_var.set(parsed["allow_remote_lock"])
+        self.server_insecure_http_var.set(parsed["allow_insecure_http"])
+        self.server_test_var.set("Filled in from the pasted command. Press Test connection, then Save.")
+
+    def _test_server_connection(self) -> None:
+        from ..config import ServerSettings
+        from ..core.sync import FleetSyncClient
+
+        settings = ServerSettings(
+            enabled=True,
+            url=self.server_url_var.get().strip().rstrip("/") or None,
+            device_id=self.server_device_id_var.get().strip() or None,
+            device_token=self.server_token_var.get().strip() or None,
+            allow_remote_lock=bool(self.server_remote_lock_var.get()),
+            allow_insecure_http=bool(self.server_insecure_http_var.get()),
+            verify_tls=self.config.server.verify_tls,
+            ca_file=self.config.server.ca_file,
+        )
+        self.server_test_var.set("Testing the connection...")
+
+        def worker() -> None:
+            try:
+                ok, message = FleetSyncClient(settings, state_dir=self.state_dir).test_connection()
+            except Exception as exc:  # keep the UI responsive whatever happens
+                ok, message = False, str(exc)
+            try:
+                self.root.after(0, lambda: self.server_test_var.set(("OK: " if ok else "Problem: ") + message))
+            except (RuntimeError, tk.TclError):
+                pass
+
+        threading.Thread(target=worker, name="tripwire-server-test", daemon=True).start()
 
     def _verify_vault_integrity(self) -> None:
         ok, count, message = self.storage.verify_hash_chain()

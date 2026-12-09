@@ -369,6 +369,26 @@ class DesktopAppWindowTests(unittest.TestCase):
         else:
             self.assertNotIn("Add startup PIN...", labels)
 
+    def test_paste_connect_command_fills_the_fleet_fields(self) -> None:
+        command = ('tripwire server connect --url "http://192.168.1.20:8787" --device-id "dev-abc" '
+                   '--token "tw_secret" --allow-remote-lock --allow-insecure-http')
+        with mock.patch.object(self.app.root, "clipboard_get", return_value=command):
+            self.app._paste_connect_command()
+        self.assertTrue(self.app.server_enabled_var.get())
+        self.assertEqual(self.app.server_url_var.get(), "http://192.168.1.20:8787")
+        self.assertEqual(self.app.server_device_id_var.get(), "dev-abc")
+        self.assertEqual(self.app.server_token_var.get(), "tw_secret")
+        self.assertTrue(self.app.server_remote_lock_var.get())
+        self.assertTrue(self.app.server_insecure_http_var.get())
+        with mock.patch.object(self.app.root, "clipboard_get", return_value="not a command"), \
+                mock.patch.object(self.app_module.messagebox, "showinfo") as shown:
+            self.app._paste_connect_command()
+        shown.assert_called_once()
+        self.app.server_token_var.set("")
+        self.app._test_server_connection()
+        self.pump(lambda: self.app.server_test_var.get().startswith("Problem"), timeout=5)
+        self.assertIn("Fill in", self.app.server_test_var.get())
+
     def test_changes_section_and_uninstall_keeps_evidence(self) -> None:
         from tripwire.ui import undo
 

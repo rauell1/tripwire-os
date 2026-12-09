@@ -122,7 +122,9 @@ tripwire server start --host 0.0.0.0 --port 8787 --tls-cert fullchain.pem --tls-
 tripwire server connect --url "https://tripwire.example.com" --device-id "dev-..." --token "tw_..." --allow-remote-lock
 ```
 
-Wrong passwords are throttled, the dashboard sends a strict Content Security Policy and refuses cross-site requests, and laptops refuse to send their token over plain HTTP to another computer. Remote lock is **opt-in per laptop** (`server.allow_remote_lock: false` by default) and requires the administrator to re-enter their password in the Fleet Console before queueing a `LOCK_WORKSTATION` command. Each lock runs once and expires if the laptop does not collect it within an hour. Every remote lock attempt (`REMOTE_LOCK_EXECUTED` / `REMOTE_LOCK_DENIED`) is logged locally and on the server.
+**Server on your phone or a home PC:** see [docs/PHONE.md](docs/PHONE.md). The Fleet Console fits a phone screen, the server runs on Android with Termux, and laptops connect over your home network with `--allow-insecure-http` (or over HTTPS with your own certificate and `--ca-file`). In the app, **Storage > Paste connect command** and **Test connection** fill in and check the settings for you.
+
+Wrong passwords are throttled, the dashboard sends a strict Content Security Policy and refuses cross-site requests, and laptops refuse to send their token over plain HTTP to another computer unless you allow it for your home network. Plain HTTP to a public internet address is always refused. Remote lock is **opt-in per laptop** (`server.allow_remote_lock: false` by default) and requires the administrator to re-enter their password in the Fleet Console before queueing a `LOCK_WORKSTATION` command. Each lock runs once and expires if the laptop does not collect it within an hour. Every remote lock attempt (`REMOTE_LOCK_EXECUTED` / `REMOTE_LOCK_DENIED`) is logged locally and on the server.
 
 ## Agent and CLI commands
 

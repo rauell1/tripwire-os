@@ -80,7 +80,7 @@ DASHBOARD_HTML = """<!DOCTYPE html>
   .muted { color: var(--muted); font-size: 12px; }
   .error-box { background: rgba(239,68,68,0.15); border: 1px solid rgba(239,68,68,0.4); color: #fecaca; padding: 10px 12px; border-radius: 8px; margin-bottom: 12px; font-size: 13px; }
   .ok-box { background: rgba(34,197,94,0.15); border: 1px solid rgba(34,197,94,0.4); color: #bbf7d0; padding: 10px 12px; border-radius: 8px; margin-bottom: 12px; font-size: 13px; }
-  pre.code { background: #070b16; border: 1px solid var(--border); padding: 12px; border-radius: 8px; overflow-x: auto; font-size: 12px; color: #c7d7ff; }
+  pre.code { background: #070b16; border: 1px solid var(--border); padding: 12px; border-radius: 8px; white-space: pre-wrap; overflow-wrap: anywhere; font-size: 12px; color: #c7d7ff; user-select: all; -webkit-user-select: all; }
   .modal-backdrop {
     position: fixed; inset: 0; background: rgba(0,0,0,0.7); display: none;
     align-items: center; justify-content: center; z-index: 50; padding: 16px;
@@ -89,6 +89,33 @@ DASHBOARD_HTML = """<!DOCTYPE html>
   .modal { background: var(--surface); border: 1px solid var(--border); border-radius: var(--radius); padding: 20px; max-width: 520px; width: 100%; }
   .modal img { max-width: 100%; border-radius: 8px; display: block; margin: 0 auto 12px; }
   .hidden { display: none !important; }
+  /* Phones: tables become one card per row, with the column name beside each value. */
+  @media (max-width: 720px) {
+    header { padding: 10px 14px; flex-wrap: wrap; gap: 8px; position: static; }
+    .brand { font-size: 16px; }
+    #whoami { display: none; }
+    .container { margin: 14px auto; padding: 0 12px; }
+    .auth-wrap { margin: 32px auto; }
+    .grid-4 { grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 10px; margin-bottom: 14px; }
+    .stat { padding: 12px; }
+    .stat-val { font-size: 22px; }
+    .stat-label { font-size: 11px; }
+    .card { padding: 14px; }
+    button { min-height: 40px; padding: 9px 14px; font-size: 14px; }
+    input, select { font-size: 16px; }
+    .toolbar select { width: 100%; }
+    table.stack thead { display: none; }
+    table.stack, table.stack tbody, table.stack tr, table.stack td { display: block; width: 100%; }
+    table.stack tr { border: 1px solid var(--border); border-radius: 8px; margin-bottom: 10px; padding: 4px 12px; background: var(--surface-2); }
+    table.stack td { border: 0; padding: 7px 0; display: flex; justify-content: space-between; align-items: center; gap: 12px; text-align: right; overflow-wrap: anywhere; }
+    table.stack td::before { content: attr(data-label); color: var(--muted); font-size: 11px; font-weight: 600; text-transform: uppercase; letter-spacing: 0.4px; text-align: left; flex: none; }
+    table.stack td[colspan] { display: block; text-align: left; }
+    table.stack td[colspan]::before { content: none; }
+    table.stack td.row-actions { justify-content: stretch; }
+    table.stack td.row-actions::before { content: none; }
+    table.stack td.row-actions button { flex: 1; }
+    .thumb { width: 96px; height: 64px; }
+  }
 </style>
 </head>
 <body>
@@ -134,7 +161,7 @@ DASHBOARD_HTML = """<!DOCTYPE html>
       <button data-action="enroll">+ Enroll Laptop</button>
     </div>
     <div style="overflow-x:auto;">
-      <table>
+      <table class="stack">
         <thead>
           <tr>
             <th>Laptop</th><th>Status</th><th>OS &amp; User</th><th>Last Seen</th><th>Remote Lock</th><th>Actions</th>
@@ -156,7 +183,7 @@ DASHBOARD_HTML = """<!DOCTYPE html>
       </div>
     </div>
     <div style="overflow-x:auto;">
-      <table>
+      <table class="stack">
         <thead>
           <tr>
             <th>Time</th><th>Laptop</th><th>Event</th><th>User</th><th>Flags</th><th>Photo</th>
@@ -170,7 +197,7 @@ DASHBOARD_HTML = """<!DOCTYPE html>
   <div class="card">
     <h2>Remote Command Audit Log</h2>
     <div style="overflow-x:auto;">
-      <table>
+      <table class="stack">
         <thead>
           <tr>
             <th>Issued</th><th>Laptop</th><th>Command</th><th>Issued By</th><th>Status</th><th>Result</th>
@@ -199,7 +226,9 @@ DASHBOARD_HTML = """<!DOCTYPE html>
       <div class="ok-box">Laptop enrolled! Save this one-time token - it will not be shown again.</div>
       <label>Run this command on the laptop to connect it:</label>
       <pre id="enroll-cli" class="code"></pre>
-      <div style="display:flex;gap:8px;justify-content:flex-end;">
+      <p class="muted" style="margin-top:0;">Tip: open this page on the laptop itself to enroll it, then copy and paste. In the TripWire app, Storage &gt; Fleet Server has a "Paste connect command" button.</p>
+      <div style="display:flex;gap:8px;justify-content:flex-end;align-items:center;flex-wrap:wrap;">
+        <span id="copy-note" class="muted hidden" style="margin-right:auto;"></span>
         <button class="secondary" data-action="copy-cli">Copy Command</button>
         <button data-action="enroll-done">Done</button>
       </div>
@@ -311,6 +340,24 @@ async function logout() {
   await checkSession();
 }
 
+// Puts each column name on its cells, so the phone layout can show it.
+function labelCells(tbody) {
+  const heads = Array.from(tbody.closest('table').querySelectorAll('thead th')).map(th => th.textContent.trim());
+  tbody.querySelectorAll('tr').forEach(tr => {
+    Array.from(tr.children).forEach((td, i) => {
+      if (td.hasAttribute('colspan') || !heads[i]) return;
+      td.setAttribute('data-label', heads[i]);
+      // One box per cell keeps a name and its second line together on the right.
+      if (td.childNodes.length > 1 && !td.classList.contains('row-actions')) {
+        const box = document.createElement('div');
+        box.className = 'cell';
+        while (td.firstChild) box.appendChild(td.firstChild);
+        td.appendChild(box);
+      }
+    });
+  });
+}
+
 async function refreshAll() {
   await Promise.all([loadDevices(), loadEvents(), loadCommands()]);
 }
@@ -348,6 +395,7 @@ async function loadDevices() {
       </td>
     </tr>
   `).join('');
+  labelCells(tbody);
 }
 
 async function loadEvents() {
@@ -373,6 +421,7 @@ async function loadEvents() {
       <td>${e.image_url ? `<img class="thumb" src="${esc(e.image_url)}" data-action="photo" data-url="${esc(e.image_url)}" data-caption="${esc(e.device_name + ' · ' + e.event_type + ' · ' + fmtTime(e.timestamp))}" alt="capture">` : '<span class="muted">-</span>'}</td>
     </tr>
   `).join('');
+  labelCells(tbody);
 }
 
 async function loadCommands() {
@@ -393,6 +442,7 @@ async function loadCommands() {
       <td class="muted">${esc(c.result_message || c.reason || '-')}</td>
     </tr>
   `).join('');
+  labelCells(tbody);
 }
 
 function openEnrollModal() {
@@ -410,7 +460,11 @@ async function submitEnroll() {
   try {
     const res = await api('/api/devices/enroll', { method: 'POST', body: JSON.stringify({ name }) });
     const origin = window.location.origin;
-    const cli = `tripwire server connect --url "${origin}" --device-id "${res.device_id}" --token "${res.device_token}" --allow-remote-lock`;
+    const host = window.location.hostname;
+    const local = host === 'localhost' || host === '127.0.0.1' || host === '[::1]';
+    // Plain http to a phone or PC on the home network needs the laptop's consent.
+    const httpFlag = (window.location.protocol === 'http:' && !local) ? ' --allow-insecure-http' : '';
+    const cli = `tripwire server connect --url "${origin}" --device-id "${res.device_id}" --token "${res.device_token}" --allow-remote-lock${httpFlag}`;
     document.getElementById('enroll-cli').textContent = cli;
     document.getElementById('enroll-step-1').classList.add('hidden');
     document.getElementById('enroll-step-2').classList.remove('hidden');
@@ -421,7 +475,25 @@ async function submitEnroll() {
 }
 
 function copyEnrollCli() {
-  navigator.clipboard?.writeText(document.getElementById('enroll-cli').textContent);
+  const text = document.getElementById('enroll-cli').textContent;
+  const note = document.getElementById('copy-note');
+  const done = ok => { note.textContent = ok ? 'Copied' : 'Press and hold the command to copy it'; note.classList.remove('hidden'); };
+  // The clipboard API only exists on https or localhost pages; fall back for http on a home network.
+  if (navigator.clipboard && window.isSecureContext) {
+    navigator.clipboard.writeText(text).then(() => done(true), () => done(fallbackCopy(text)));
+  } else {
+    done(fallbackCopy(text));
+  }
+}
+
+function fallbackCopy(text) {
+  const area = document.createElement('textarea');
+  area.value = text; area.setAttribute('readonly', ''); area.style.position = 'fixed'; area.style.opacity = '0';
+  document.body.appendChild(area); area.select();
+  let ok = false;
+  try { ok = document.execCommand('copy'); } catch (err) { ok = false; }
+  area.remove();
+  return ok;
 }
 
 function openLockModal(deviceId, name) {

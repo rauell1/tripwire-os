@@ -101,6 +101,12 @@ def build_parser() -> argparse.ArgumentParser:
     srv_connect.add_argument("--allow-remote-lock", action="store_true", help="Allow authorized admins on the server to remotely lock this laptop.")
     srv_connect.add_argument("--no-upload-images", action="store_true", help="Sync event metadata only without uploading captured JPEGs.")
     srv_connect.add_argument("--insecure-tls", action="store_true", help="Disable TLS certificate verification (for self-signed dev servers only).")
+    srv_connect.add_argument("--allow-insecure-http", action="store_true",
+                             help="Allow plain http:// to a server on your own network, such as a phone at home or a Tailscale address. "
+                                  "Public internet addresses are still refused.")
+    srv_connect.add_argument("--no-test", action="store_true", help="Save the settings without testing the connection.")
+    srv_connect.add_argument("--ca-file", default=None,
+                             help="Certificate file (PEM) to trust for a self-signed https:// server, so checks stay on.")
 
     server_sub.add_parser("disconnect", help="Disable Fleet Server sync and clear stored device token.")
 
@@ -510,10 +516,20 @@ def _run_server(args: argparse.Namespace, config_path: Path) -> int:
         config.server.allow_remote_lock = bool(args.allow_remote_lock)
         config.server.upload_images = not bool(args.no_upload_images)
         config.server.verify_tls = not bool(args.insecure_tls)
+        config.server.allow_insecure_http = bool(args.allow_insecure_http)
+        config.server.ca_file = str(Path(args.ca_file).expanduser().resolve()) if args.ca_file else None
         saved = save_config(config, config_path)
-        print(f"Connected to Fleet Server {config.server.url} as {config.server.device_id} (saved to {saved}).")
+        print(f"Saved Fleet Server {config.server.url} as {config.server.device_id} (in {saved}).")
         print(f"Remote lock: {'ENABLED' if config.server.allow_remote_lock else 'disabled'}")
-        return 0
+        if args.no_test:
+            return 0
+        from .core.sync import FleetSyncClient
+
+        ok, message = FleetSyncClient(config.server, state_dir=default_state_dir()).test_connection()
+        print(message, file=sys.stdout if ok else sys.stderr)
+        if not ok:
+            print("The settings were saved anyway; the agent keeps retrying once the problem is fixed.", file=sys.stderr)
+        return 0 if ok else 3
     config.server.enabled = False
     config.server.device_token = None
     config.server.allow_remote_lock = False
