@@ -83,9 +83,9 @@ function Save-TripWireJournal {
     $Journal.entries = @($Journal.entries)
     $json = $Journal | ConvertTo-Json -Depth 8
     $temp = "$path.tmp"
-    [IO.File]::WriteAllText($temp, $json, [Text.UTF8Encoding]::new($false))
+    [IO.File]::WriteAllText($temp, [string]$json, (New-Object System.Text.UTF8Encoding($false)))
     if (Test-Path -LiteralPath $path -PathType Leaf) {
-        [IO.File]::Replace($temp, $path, $null)
+        [IO.File]::Replace($temp, $path, [NullString]::Value)
     } else {
         [IO.File]::Move($temp, $path)
     }

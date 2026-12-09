@@ -356,6 +356,7 @@ class WindowsRestoreRunTests(unittest.TestCase):
             results = Path(tmp) / "results.json"
             helpers = SCRIPTS / "TripWire-Journal.ps1"
             setup = self._ps(
+                "$ErrorActionPreference = 'Stop'; "
                 f"New-Item -Path '{self.KEY}' -Force | Out-Null; "
                 f"New-ItemProperty -LiteralPath '{self.KEY}' -Name Existing -PropertyType DWord -Value 7 -Force | Out-Null; "
                 f". '{helpers}'; "
@@ -365,6 +366,7 @@ class WindowsRestoreRunTests(unittest.TestCase):
                 f"New-ItemProperty -LiteralPath '{self.KEY}' -Name Changedlater -PropertyType DWord -Value 5 -Force | Out-Null"
             )
             self.assertEqual(setup.returncode, 0, setup.stdout + setup.stderr)
+            self.assertEqual(len(json.loads(journal.read_text(encoding="utf-8-sig"))["entries"]), 3, setup.stdout + setup.stderr)
             data = json.loads(journal.read_text(encoding="utf-8-sig"))
             data["entries"].append(_entry("forged", "registry_value", path=r"HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Run",
                                           name="Evil", existed=False, original_value=None, new_value=1))

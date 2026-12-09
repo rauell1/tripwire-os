@@ -44,8 +44,14 @@ function Finish {
     param([int]$Code)
     if ($ResultPath) {
         try {
-            $payload = [pscustomobject]@{ finished = (Get-Date).ToUniversalTime().ToString('o'); dry_run = [bool]$DryRun; results = @($results) }
-            [IO.File]::WriteAllText($ResultPath, ($payload | ConvertTo-Json -Depth 6), [Text.UTF8Encoding]::new($false))
+            # A plain ordered hashtable: Windows PowerShell 5.1 can fail with
+            # "Argument types do not match" when casting one that holds an array.
+            $payload = [ordered]@{}
+            $payload['finished'] = (Get-Date).ToUniversalTime().ToString('o')
+            $payload['dry_run'] = [bool]$DryRun
+            $payload['results'] = [object[]]$results.ToArray()
+            $json = [string](ConvertTo-Json -InputObject $payload -Depth 6)
+            [IO.File]::WriteAllText($ResultPath, $json, (New-Object System.Text.UTF8Encoding($false)))
         } catch { Write-Host "Could not write the result file: $($_.Exception.Message)" -ForegroundColor Red }
     }
     if (-not $NonInteractive) { Read-Host "`nPress Enter to close this window" | Out-Null }
