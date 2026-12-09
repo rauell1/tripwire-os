@@ -6,7 +6,7 @@ import hashlib
 import json
 import tempfile
 import unittest
-from pathlib import Path
+from pathlib import Path, PureWindowsPath
 
 from tripwire.core.updater import (
     ReleaseAsset,
@@ -150,3 +150,135 @@ class UpdaterTests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class WindowsSwapScriptTests(unittest.TestCase):
+    """The exe swap script: renaming versioned files and keeping the agent working."""
+
+    def test_versioned_name_follows_the_new_release(self) -> None:
+        from tripwire.core.updater import updated_executable_path
+
+        folder = PureWindowsPath("C:/Users/alex/Downloads")
+        current = folder / "TripWireOS-v1.0.0-windows-x64.exe"
+        self.assertEqual(
+            updated_executable_path(current, "TripWireOS-v1.5.0-windows-x64.exe"),
+            folder / "TripWireOS-v1.5.0-windows-x64.exe",
+        )
+
+    def test_custom_or_same_names_are_kept(self) -> None:
+        from tripwire.core.updater import updated_executable_path
+
+        folder = PureWindowsPath("C:/Tools")
+        for name in ("TripWire.exe", "tripwire-os.exe", "TripWireOS-v1.0.0-windows-x64 (1).exe"):
+            current = folder / name
+            self.assertEqual(updated_executable_path(current, "TripWireOS-v1.5.0-windows-x64.exe"), current)
+        same = folder / "TripWireOS-v1.5.0-windows-x64.exe"
+        self.assertEqual(updated_executable_path(same, "TripWireOS-v1.5.0-windows-x64.exe"), same)
+        current = folder / "TripWireOS-v1.0.0-windows-x64.exe"
+        self.assertEqual(updated_executable_path(current, "TripWireOS-v1.5.0.exe.part"), current)
+
+    def _script(self, **overrides) -> str:
+        from tripwire.core.updater import build_windows_swap_script
+
+        options = dict(
+            pid=4242,
+            source=PureWindowsPath("C:/Temp/it's/TripWireOS-v1.5.0-windows-x64.exe"),
+            target=PureWindowsPath("C:/Apps/TripWireOS-v1.0.0-windows-x64.exe"),
+            renamed=PureWindowsPath("C:/Apps/TripWireOS-v1.5.0-windows-x64.exe"),
+            relaunch_args=["ui"],
+            restart_agent_task=True,
+        )
+        options.update(overrides)
+        return build_windows_swap_script(**options)
+
+    def test_script_moves_task_and_shortcut_to_the_new_name(self) -> None:
+        script = self._script()
+        self.assertIn("$pidToWait = 4242", script)
+        self.assertIn("$source = 'C:\\Temp\\it''s\\TripWireOS-v1.5.0-windows-x64.exe'", script)
+        self.assertIn("$renamed = 'C:\\Apps\\TripWireOS-v1.5.0-windows-x64.exe'", script)
+        self.assertIn("$backup = 'C:\\Apps\\TripWireOS-v1.0.0-windows-x64.exe.old'", script)
+        self.assertIn("Set-ScheduledTask -TaskName $taskName -Action $action -ErrorAction Stop", script)
+        self.assertIn("'TripWire OS.lnk'", script)
+        self.assertIn("Copy-Item -LiteralPath $source -Destination $final -Force", script)
+        self.assertIn("Start-Process -FilePath $final -ArgumentList @('ui')", script)
+        self.assertIn("Start-ScheduledTask -TaskName $taskName", script)
+        # If the task cannot be repointed, the old name is kept.
+        catch_block = script.split("Set-ScheduledTask -TaskName $taskName -Action $action -ErrorAction Stop", 1)[1]
+        self.assertIn("$final = $target", catch_block.split("}", 2)[1])
+
+    def test_script_without_agent_restart_or_args(self) -> None:
+        script = self._script(relaunch_args=None, restart_agent_task=False)
+        self.assertIn("Start-Process -FilePath $final\n", script)
+        self.assertNotIn("Start-ScheduledTask", script)
+
+    @unittest.skipUnless(__import__("shutil").which("powershell") or __import__("shutil").which("pwsh"),
+                         "PowerShell is not installed")
+    def test_script_parses_in_powershell(self) -> None:
+        import shutil
+        import subprocess
+
+        shell = shutil.which("powershell") or shutil.which("pwsh")
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "apply-update.ps1"
+            path.write_text(self._script(), encoding="utf-8")
+            check = (
+                "$errors = $null; "
+                f"[void][System.Management.Automation.Language.Parser]::ParseFile('{path}', [ref]$null, [ref]$errors); "
+                "if ($errors) { $errors | ForEach-Object { $_.ToString() }; exit 1 }"
+            )
+            result = subprocess.run([shell, "-NoLogo", "-NoProfile", "-Command", check],
+                                    capture_output=True, text=True, timeout=120)
+            self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+
+
+class StartMenuShortcutTests(unittest.TestCase):
+    def test_shortcut_path_uses_appdata(self) -> None:
+        from tripwire.core.shortcut import start_menu_shortcut_path
+
+        path = start_menu_shortcut_path({"APPDATA": "/home/alex/AppData/Roaming"})
+        self.assertEqual(path.name, "TripWire OS.lnk")
+        self.assertEqual(path.parent.name, "Programs")
+        self.assertIsNone(start_menu_shortcut_path({}))
+
+    def test_shortcut_script_points_at_the_exe(self) -> None:
+        from tripwire.core.shortcut import build_shortcut_script
+
+        script = build_shortcut_script(PureWindowsPath("C:/Users/al'ex/Start Menu/TripWire OS.lnk"),
+                                       PureWindowsPath("C:/Apps/TripWireOS-v1.5.0-windows-x64.exe"))
+        self.assertIn("$shortcut = 'C:\\Users\\al''ex\\Start Menu\\TripWire OS.lnk'", script)
+        self.assertIn("$target = 'C:\\Apps\\TripWireOS-v1.5.0-windows-x64.exe'", script)
+        self.assertIn('$link.IconLocation = "$target,0"', script)
+        self.assertIn("$link.Save()", script)
+
+    def test_create_is_refused_off_windows(self) -> None:
+        import os
+
+        from tripwire.core.shortcut import create_start_menu_shortcut
+
+        if os.name == "nt":
+            self.skipTest("Windows creates real shortcuts")
+        ok, message = create_start_menu_shortcut(Path("/tmp/tripwire"))
+        self.assertFalse(ok)
+        self.assertIn("only available on Windows", message)
+
+    @unittest.skipUnless(__import__("shutil").which("powershell") or __import__("shutil").which("pwsh"),
+                         "PowerShell is not installed")
+    def test_shortcut_script_parses_in_powershell(self) -> None:
+        import shutil
+        import subprocess
+
+        from tripwire.core.shortcut import build_shortcut_script
+
+        shell = shutil.which("powershell") or shutil.which("pwsh")
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "shortcut.ps1"
+            path.write_text(build_shortcut_script(PureWindowsPath("C:/x/TripWire OS.lnk"),
+                                                  PureWindowsPath("C:/x/t.exe")), encoding="utf-8")
+            check = (
+                "$errors = $null; "
+                f"[void][System.Management.Automation.Language.Parser]::ParseFile('{path}', [ref]$null, [ref]$errors); "
+                "if ($errors) { $errors | ForEach-Object { $_.ToString() }; exit 1 }"
+            )
+            result = subprocess.run([shell, "-NoLogo", "-NoProfile", "-Command", check],
+                                    capture_output=True, text=True, timeout=120)
+            self.assertEqual(result.returncode, 0, result.stdout + result.stderr)

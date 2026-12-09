@@ -71,19 +71,27 @@ class MonitorSettings:
 
 
 @dataclass(slots=True)
+class AlertSettings:
+    # Desktop notification from the agent for wrong passwords, risky sign-ins
+    # and USB drives plugged in while the screen is locked.
+    desktop_notifications: bool = True
+
+
+@dataclass(slots=True)
 class AppConfig:
     version: int = 1
     agent: AgentSettings = field(default_factory=AgentSettings)
     camera: CameraSettings = field(default_factory=CameraSettings)
     storage: StorageSettings = field(default_factory=StorageSettings)
     monitors: MonitorSettings = field(default_factory=MonitorSettings)
+    alerts: AlertSettings = field(default_factory=AlertSettings)
 
     @classmethod
     def from_dict(cls, data: dict[str, Any]) -> "AppConfig":
         """Build a config while rejecting unknown top-level and nested keys."""
         if not isinstance(data, dict):
             raise ConfigError("Configuration root must be a JSON object.")
-        allowed = {"version", "agent", "camera", "storage", "monitors"}
+        allowed = {"version", "agent", "camera", "storage", "monitors", "alerts"}
         unknown = set(data) - allowed
         if unknown:
             raise ConfigError(f"Unknown configuration key(s): {', '.join(sorted(unknown))}")
@@ -116,6 +124,7 @@ class AppConfig:
                 camera=section("camera", CameraSettings, CameraSettings()),
                 storage=section("storage", StorageSettings, StorageSettings()),
                 monitors=section("monitors", MonitorSettings, MonitorSettings()),
+                alerts=section("alerts", AlertSettings, AlertSettings()),
             )
         except (TypeError, ValueError) as exc:
             if isinstance(exc, ConfigError):
@@ -168,7 +177,8 @@ class AppConfig:
                             ("monitors.windows_usb_storage", self.monitors.windows_usb_storage),
                             ("monitors.linux_auth_log", self.monitors.linux_auth_log),
                             ("monitors.linux_usb_storage", self.monitors.linux_usb_storage),
-                            ("monitors.linux_external_mounts", self.monitors.linux_external_mounts)):
+                            ("monitors.linux_external_mounts", self.monitors.linux_external_mounts),
+                            ("alerts.desktop_notifications", self.alerts.desktop_notifications)):
             if not isinstance(value, bool):
                 raise ConfigError(f"{name} must be true or false.")
         for name, value in (("storage.mount_path", self.storage.mount_path),

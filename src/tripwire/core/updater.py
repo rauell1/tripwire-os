@@ -16,7 +16,7 @@ import urllib.error
 import urllib.parse
 import urllib.request
 from dataclasses import dataclass, field
-from pathlib import Path
+from pathlib import Path, PurePath
 from typing import Any, Callable
 
 from .. import __version__
@@ -376,6 +376,124 @@ def download_and_verify_asset(
     return target
 
 
+VERSIONED_EXE_PATTERN = re.compile(r"^TripWireOS-v\d+\.\d+\.\d+-windows-x64\.exe$", re.IGNORECASE)
+AGENT_TASK_NAME = "TripWireAgent"
+START_MENU_SHORTCUT_NAME = "TripWire OS.lnk"
+
+
+def updated_executable_path(current: PurePath, downloaded_name: str) -> PurePath:
+    """Where the updated exe should live after the swap.
+
+    A release exe is named after its version (``TripWireOS-v1.4.0-...exe``).
+    Swapping a new build in under the old name left files called v1.0.0 that
+    really ran a later version, so a versioned name follows the new release.
+    Any name the user picked themselves is kept.
+    """
+    if (
+        VERSIONED_EXE_PATTERN.match(current.name)
+        and VERSIONED_EXE_PATTERN.match(downloaded_name)
+        and current.name.casefold() != downloaded_name.casefold()
+    ):
+        return current.with_name(downloaded_name)
+    return current
+
+
+def _ps_quote(value: str | PurePath) -> str:
+    return "'" + str(value).replace("'", "''") + "'"
+
+
+def build_windows_swap_script(
+    *,
+    pid: int,
+    source: PurePath,
+    target: PurePath,
+    renamed: PurePath,
+    relaunch_args: list[str] | None = None,
+    restart_agent_task: bool = False,
+) -> str:
+    """PowerShell that waits for the app to exit, swaps the exe and relaunches it.
+
+    When ``renamed`` differs from ``target`` the new exe takes the new name,
+    and the sign-in task and Start menu shortcut are pointed at it. If the
+    task cannot be updated (for example it was registered by an
+    administrator), the old name is kept so the agent still starts.
+    """
+    args_literal = ", ".join(_ps_quote(item) for item in (relaunch_args or []))
+    relaunch_line = (
+        f"Start-Process -FilePath $final -ArgumentList @({args_literal})"
+        if args_literal
+        else "Start-Process -FilePath $final"
+    )
+    lines = [
+        "$ErrorActionPreference = 'Stop'",
+        f"$pidToWait = {int(pid)}",
+        f"$source = {_ps_quote(source)}",
+        f"$target = {_ps_quote(target)}",
+        f"$renamed = {_ps_quote(renamed)}",
+        f"$backup = {_ps_quote(target.with_suffix('.exe.old'))}",
+        f"$taskName = {_ps_quote(AGENT_TASK_NAME)}",
+        f"$shortcut = Join-Path ([Environment]::GetFolderPath('Programs')) {_ps_quote(START_MENU_SHORTCUT_NAME)}",
+        "for ($i = 0; $i -lt 60; $i++) {",
+        "  if (-not (Get-Process -Id $pidToWait -ErrorAction SilentlyContinue)) { break }",
+        "  Start-Sleep -Milliseconds 500",
+        "}",
+        "Start-Sleep -Milliseconds 800",
+        "Get-ChildItem Env: | Where-Object { $_.Name -eq '_MEIPASS2' -or $_.Name -like '_PYI_*' -or $_.Name -eq 'TCL_LIBRARY' -or $_.Name -eq 'TK_LIBRARY' } | ForEach-Object { Remove-Item ('Env:' + $_.Name) -ErrorAction SilentlyContinue }",
+        "$final = $target",
+        "$task = Get-ScheduledTask -TaskName $taskName -ErrorAction SilentlyContinue",
+        "if ($renamed -ne $target) {",
+        "  $final = $renamed",
+        "  if ($task -and $task.Actions.Count -gt 0 -and $task.Actions[0].Execute -eq $target) {",
+        "    try {",
+        "      $action = $task.Actions[0]",
+        "      $action.Execute = $renamed",
+        "      Set-ScheduledTask -TaskName $taskName -Action $action -ErrorAction Stop | Out-Null",
+        "    } catch {",
+        "      $final = $target",
+        "    }",
+        "  }",
+        "}",
+        "if (Test-Path -LiteralPath $backup) { Remove-Item -LiteralPath $backup -Force -ErrorAction SilentlyContinue }",
+        "if (Test-Path -LiteralPath $target) { Move-Item -LiteralPath $target -Destination $backup -Force }",
+        "try {",
+        "  Copy-Item -LiteralPath $source -Destination $final -Force",
+        "} catch {",
+        "  if (Test-Path -LiteralPath $backup) { Move-Item -LiteralPath $backup -Destination $target -Force }",
+        "  if ($final -ne $target -and $task) {",
+        "    $action = $task.Actions[0]",
+        "    $action.Execute = $target",
+        "    Set-ScheduledTask -TaskName $taskName -Action $action -ErrorAction SilentlyContinue | Out-Null",
+        "  }",
+        "  throw",
+        "}",
+        "for ($i = 0; $i -lt 20 -and (Test-Path -LiteralPath $backup); $i++) {",
+        "  Remove-Item -LiteralPath $backup -Force -ErrorAction SilentlyContinue",
+        "  if (Test-Path -LiteralPath $backup) { Start-Sleep -Milliseconds 500 }",
+        "}",
+        "if (Test-Path -LiteralPath $shortcut) {",
+        "  try {",
+        "    $shell = New-Object -ComObject WScript.Shell",
+        "    $link = $shell.CreateShortcut($shortcut)",
+        "    if ($link.TargetPath -eq $target -or $link.TargetPath -eq $final) {",
+        "      $link.TargetPath = $final",
+        "      $link.IconLocation = \"$final,0\"",
+        "      $link.WorkingDirectory = Split-Path -Parent $final",
+        "      $link.Save()",
+        "    }",
+        "  } catch { }",
+        "}",
+        relaunch_line,
+    ]
+    if restart_agent_task:
+        lines += [
+            "if ($task) {",
+            "  Start-Sleep -Seconds 2",
+            "  Start-ScheduledTask -TaskName $taskName -ErrorAction SilentlyContinue",
+            "}",
+        ]
+    return "\n".join(lines) + "\n"
+
+
 def apply_update(
     downloaded_file: Path,
     *,
@@ -395,47 +513,17 @@ def apply_update(
 
     if is_frozen and os.name == "nt" and suffix == ".exe":
         target_exe = current_executable or Path(sys.executable).resolve()
-        backup_exe = target_exe.with_suffix(".exe.old")
+        final_exe = updated_executable_path(target_exe, downloaded_file.name)
         powershell = shutil.which("powershell.exe") or shutil.which("pwsh.exe") or "powershell.exe"
         script_dir = Path(tempfile.mkdtemp(prefix="tripwire-update-"))
         script_path = script_dir / "apply-update.ps1"
-        args_literal = ", ".join(
-            "'" + item.replace("'", "''") + "'" for item in (relaunch_args or [])
-        )
-        relaunch_line = (
-            f"Start-Process -FilePath $target -ArgumentList @({args_literal})"
-            if args_literal
-            else "Start-Process -FilePath $target"
-        )
-        script_content = (
-            "$ErrorActionPreference = 'Stop'\n"
-            f"$pidToWait = {os.getpid()}\n"
-            f"$source = '{str(downloaded_file).replace(chr(39), chr(39) * 2)}'\n"
-            f"$target = '{str(target_exe).replace(chr(39), chr(39) * 2)}'\n"
-            f"$backup = '{str(backup_exe).replace(chr(39), chr(39) * 2)}'\n"
-            "for ($i = 0; $i -lt 60; $i++) {\n"
-            "  if (-not (Get-Process -Id $pidToWait -ErrorAction SilentlyContinue)) { break }\n"
-            "  Start-Sleep -Milliseconds 500\n"
-            "}\n"
-            "Start-Sleep -Milliseconds 800\n"
-            "Get-ChildItem Env: | Where-Object { $_.Name -eq '_MEIPASS2' -or $_.Name -like '_PYI_*' -or $_.Name -eq 'TCL_LIBRARY' -or $_.Name -eq 'TK_LIBRARY' } | ForEach-Object { Remove-Item ('Env:' + $_.Name) -ErrorAction SilentlyContinue }\n"
-            "if (Test-Path -LiteralPath $backup) { Remove-Item -LiteralPath $backup -Force -ErrorAction SilentlyContinue }\n"
-            "if (Test-Path -LiteralPath $target) { Move-Item -LiteralPath $target -Destination $backup -Force }\n"
-            "try {\n"
-            "  Copy-Item -LiteralPath $source -Destination $target -Force\n"
-            "} catch {\n"
-            "  if (Test-Path -LiteralPath $backup) { Move-Item -LiteralPath $backup -Destination $target -Force }\n"
-            "  throw\n"
-            "}\n"
-            "for ($i = 0; $i -lt 20 -and (Test-Path -LiteralPath $backup); $i++) {\n"
-            "  Remove-Item -LiteralPath $backup -Force -ErrorAction SilentlyContinue\n"
-            "  if (Test-Path -LiteralPath $backup) { Start-Sleep -Milliseconds 500 }\n"
-            "}\n"
-            f"{relaunch_line}\n"
-            + ("if (Get-ScheduledTask -TaskName 'TripWireAgent' -ErrorAction SilentlyContinue) {\n"
-               "  Start-Sleep -Seconds 2\n"
-               "  Start-ScheduledTask -TaskName 'TripWireAgent' -ErrorAction SilentlyContinue\n"
-               "}\n" if restart_agent_task else "")
+        script_content = build_windows_swap_script(
+            pid=os.getpid(),
+            source=downloaded_file,
+            target=target_exe,
+            renamed=final_exe,
+            relaunch_args=relaunch_args,
+            restart_agent_task=restart_agent_task,
         )
         script_path.write_text(script_content, encoding="utf-8")
         flags = subprocess.CREATE_NEW_PROCESS_GROUP | subprocess.CREATE_NO_WINDOW
@@ -447,7 +535,11 @@ def apply_update(
             env=clean_pyinstaller_env(),
             creationflags=flags,
         )
-        return True, f"Verified update staged from {downloaded_file.name}. TripWire OS will close, swap the executable, and relaunch."
+        renamed_note = f" as {final_exe.name}" if final_exe != target_exe else ""
+        return True, (
+            f"Verified update staged from {downloaded_file.name}. TripWire OS will close, "
+            f"swap the executable{renamed_note}, and relaunch."
+        )
 
     if suffix == ".whl":
         result = subprocess.run(

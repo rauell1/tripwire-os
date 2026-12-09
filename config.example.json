@@ -11,7 +11,9 @@
   "camera": {
     "enabled": false,
     "device_index": 0,
-    "capture_on": ["LOGIN_FAILED"],
+    "capture_on": [
+      "LOGIN_FAILED"
+    ],
     "allow_capture_without_external_storage": false
   },
   "storage": {
@@ -28,5 +30,8 @@
     "linux_auth_log": true,
     "linux_usb_storage": true,
     "linux_external_mounts": true
+  },
+  "alerts": {
+    "desktop_notifications": true
   }
 }

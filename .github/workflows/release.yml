@@ -76,6 +76,8 @@ jobs:
         shell: pwsh
         run: |
           $exeName = "TripWireOS-$($env:RELEASE_TAG)-windows-x64"
+          python scripts\make_version_info.py $env:RELEASE_TAG build\version_info.txt
+          if ($LASTEXITCODE -ne 0) { throw "Could not write version info for $env:RELEASE_TAG" }
           pyinstaller `
             --noconfirm `
             --clean `
@@ -84,6 +86,7 @@ jobs:
             --name $exeName `
             --paths src `
             --icon src\tripwire\assets\tripwire.ico `
+            --version-file build\version_info.txt `
             --add-data "src\tripwire\scripts;tripwire\scripts" `
             --add-data "src\tripwire\assets;tripwire\assets" `
             --hidden-import tripwire.ui.app `
@@ -96,6 +99,11 @@ jobs:
         run: |
           $exe = "dist\TripWireOS-$($env:RELEASE_TAG)-windows-x64.exe"
           if (-not (Test-Path $exe)) { throw "Missing executable: $exe" }
+          $info = (Get-Item $exe).VersionInfo
+          $expected = $env:RELEASE_TAG.TrimStart('v')
+          if ($info.ProductName -ne 'TripWire OS' -or $info.ProductVersion -ne $expected) {
+            throw "Executable version info is '$($info.ProductName) $($info.ProductVersion)', expected 'TripWire OS $expected'"
+          }
           (Get-Item $exe).Length
         env:
           RELEASE_TAG: ${{ steps.tag.outputs.value }}

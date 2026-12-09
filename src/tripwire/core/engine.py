@@ -15,6 +15,7 @@ from ..models import TripWireEvent
 from ..storage.vault import VaultStorage
 from .camera import CameraCapture
 from .cooldown import CooldownGate
+from .notify import Alert, alert_for_event
 
 
 @dataclass(slots=True)
@@ -60,6 +61,7 @@ class TripWireEngine:
         dry_run: bool = False,
         logger: logging.Logger | None = None,
         clock: Callable[[], float] = time.monotonic,
+        notifier: Callable[[Alert], object] | None = None,
     ) -> None:
         self.config = config
         self.monitors = list(monitors)
@@ -74,6 +76,10 @@ class TripWireEngine:
         self.started_at = datetime.now(timezone.utc)
         # Last error per monitor; a repeating failure is logged once, not every poll.
         self.monitor_errors: dict[str, str] = {}
+        # Desktop alerts (None when turned off). Lock state is followed so a USB
+        # drive plugged in while the screen is locked can be called out.
+        self.notifier = notifier
+        self.screen_locked = False
 
     def poll_once(self) -> tuple[list[TripWireEvent], list[str]]:
         """Poll each detector independently; one failed adapter won't stop others."""
@@ -109,6 +115,7 @@ class TripWireEngine:
         """Annotate context, optionally capture, and persist even on camera failure."""
         self._annotate_risk(event)
         event_type = event.event_type.upper()
+        self._track_lock_state(event_type)
         if self.dry_run:
             event.camera_status = "dry_run"
             return event
@@ -184,7 +191,26 @@ class TripWireEngine:
         saved, message = self.storage.record_event(event)
         if not saved:
             self.logger.info("Event %s: %s", event.event_id, message)
+        self._alert(event)
         return event
+
+    def _track_lock_state(self, event_type: str) -> None:
+        if event_type == "SESSION_LOCKED":
+            self.screen_locked = True
+        elif event_type in {"SESSION_UNLOCKED", "LOGIN_SUCCEEDED"}:
+            self.screen_locked = False
+
+    def _alert(self, event: TripWireEvent) -> None:
+        """Show a desktop notification for a risky event seen while the agent runs."""
+        if self.notifier is None or event.timestamp < self.started_at:
+            return
+        alert = alert_for_event(event, screen_locked=self.screen_locked)
+        if alert is None:
+            return
+        try:
+            self.notifier(alert)
+        except Exception as exc:  # an alert must never stop the agent
+            self.logger.info("Desktop notification failed: %s", exc)
 
     def _flush_due_failed_login_burst(self, *, force: bool = False) -> None:
         """Write a compact summary when a failed-login burst window expires."""
@@ -216,6 +242,7 @@ class TripWireEngine:
             )
             summary.camera_status = "not_applicable"
             _saved, message = self.storage.record_event(summary)
+            self._alert(summary)
             self.logger.info("Coalesced %d repeated failed-login event(s): %s", unlogged_repeats, message)
         self._failed_login_burst = None
 
