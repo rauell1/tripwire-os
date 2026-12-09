@@ -12,7 +12,9 @@ import socket
 import ssl
 import threading
 import time
+import ipaddress
 import urllib.error
+import urllib.parse
 import urllib.request
 from pathlib import Path
 from typing import Any, Callable
@@ -44,6 +46,10 @@ class FleetSyncClient:
         self._file_lock = threading.Lock()
         self._last_sync_monotonic: float = 0.0
         self.last_error: str | None = None
+        # Commands already carried out, so a repeated heartbeat answer (for
+        # example after a lost acknowledgement) never locks the laptop twice.
+        self._handled_commands: list[str] = []
+        self._warned_tls = False
 
     @property
     def is_configured(self) -> bool:
@@ -62,7 +68,29 @@ class FleetSyncClient:
         ctx.verify_mode = ssl.CERT_NONE
         return ctx
 
+    def check_transport(self) -> None:
+        """Refuse to send the device token unencrypted over a network."""
+        parsed = urllib.parse.urlparse(self._base_url())
+        if parsed.scheme == "https":
+            if not self.settings.verify_tls and not self._warned_tls:
+                self._warned_tls = True
+                self.logger.warning("Fleet Server certificate checks are OFF; anyone on the network could pretend to "
+                                    "be the server. Turn verify_tls back on once the server has a real certificate.")
+            return
+        if parsed.scheme != "http":
+            raise ValueError("The Fleet Server URL must start with https://")
+        host = (parsed.hostname or "").lower()
+        loopback = host == "localhost"
+        try:
+            loopback = loopback or ipaddress.ip_address(host).is_loopback
+        except ValueError:
+            pass
+        if not loopback:
+            raise ValueError("Refusing to sync over plain http:// to another computer: the device token and photos "
+                             "would travel unencrypted. Use an https:// server URL.")
+
     def _post_json(self, path: str, payload: dict[str, Any], timeout: float = 15.0) -> dict[str, Any]:
+        self.check_transport()
         url = f"{self._base_url()}{path}"
         data = json.dumps(payload, ensure_ascii=False, default=str).encode("utf-8")
         headers = {
@@ -192,6 +220,14 @@ class FleetSyncClient:
         reason = cmd.get("reason")
         if not command_id:
             return
+        ack_path = f"/api/agent/commands/{urllib.parse.quote(command_id, safe='')}/ack"
+        if command_id in self._handled_commands:
+            try:
+                self._post_json(ack_path, {"status": "completed", "message": "Already carried out."})
+            except (urllib.error.URLError, TimeoutError, OSError, ValueError):
+                pass
+            return
+        self._handled_commands = (self._handled_commands + [command_id])[-200:]
 
         if command_type == "LOCK_WORKSTATION":
             if not self.settings.allow_remote_lock:
@@ -217,7 +253,7 @@ class FleetSyncClient:
                 record_audit_event(audit)
             try:
                 self._post_json(
-                    f"/api/agent/commands/{command_id}/ack",
+                    ack_path,
                     {"status": status, "message": message},
                 )
             except (urllib.error.URLError, TimeoutError, OSError, ValueError) as exc:
@@ -226,7 +262,7 @@ class FleetSyncClient:
 
         try:
             self._post_json(
-                f"/api/agent/commands/{command_id}/ack",
+                ack_path,
                 {"status": "denied", "message": f"Unsupported command type: {command_type}"},
             )
         except (urllib.error.URLError, TimeoutError, OSError, ValueError):

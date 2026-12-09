@@ -4,10 +4,12 @@ from __future__ import annotations
 
 import csv
 import hashlib
+import hmac
 import io
 import json
 import ntpath
 import os
+import secrets
 import shutil
 import threading
 import time
@@ -238,11 +240,74 @@ class VaultStorage:
         self._make_private_dir(root / "logs")
         self._make_private_dir(root / "logs" / "events")
 
+    # New records are signed with a secret key kept on this computer (not on the
+    # vault), so someone who edits a USB vault elsewhere cannot write a new,
+    # valid chain. Older records use plain SHA-256 and are still checked.
+    CHAIN_ALG = "hmac-sha256"
+    CHAIN_KEY_NAME = "evidence-chain.key"
+
+    def _chain_key(self) -> bytes:
+        path = self.state_dir / self.CHAIN_KEY_NAME
+        try:
+            key = path.read_bytes()
+            if len(key) >= 32:
+                return key
+        except OSError:
+            pass
+        self.state_dir.mkdir(parents=True, exist_ok=True)
+        key = secrets.token_bytes(32)
+        try:
+            fd = os.open(str(path), os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+        except FileExistsError:
+            return path.read_bytes()
+        with os.fdopen(fd, "wb") as handle:
+            handle.write(key)
+            handle.flush()
+            os.fsync(handle.fileno())
+        return key
+
     @staticmethod
-    def _compute_record_hash(record: dict, prev_hash: str) -> str:
+    def _canonical(record: dict) -> str:
         payload = {key: value for key, value in record.items() if key not in {"prev_hash", "record_hash"}}
-        canonical = json.dumps(payload, sort_keys=True, ensure_ascii=False, separators=(",", ":"), default=str)
-        return hashlib.sha256(f"{prev_hash}:{canonical}".encode("utf-8")).hexdigest()
+        return json.dumps(payload, sort_keys=True, ensure_ascii=False, separators=(",", ":"), default=str)
+
+    @classmethod
+    def _compute_record_hash(cls, record: dict, prev_hash: str, key: bytes | None = None) -> str:
+        message = f"{prev_hash}:{cls._canonical(record)}".encode("utf-8")
+        if key is not None:
+            return hmac.new(key, message, hashlib.sha256).hexdigest()
+        return hashlib.sha256(message).hexdigest()
+
+    def _anchor_path(self, jsonl_path: Path) -> Path:
+        """Where this computer remembers the newest record of a vault's chain."""
+        try:
+            identity = str(jsonl_path.resolve())
+        except OSError:
+            identity = str(jsonl_path)
+        digest = hashlib.sha256(identity.casefold().encode("utf-8")).hexdigest()[:16]
+        return self.state_dir / f"evidence-chain-head-{digest}.json"
+
+    def _read_anchor(self, jsonl_path: Path) -> dict | None:
+        try:
+            data = json.loads(self._anchor_path(jsonl_path).read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            return None
+        if isinstance(data, dict) and isinstance(data.get("record_hash"), str) and isinstance(data.get("count"), int):
+            return data
+        return None
+
+    def _write_anchor(self, jsonl_path: Path, record_hash: str) -> None:
+        try:
+            anchor = self._read_anchor(jsonl_path) or {"count": 0}
+            data = {"record_hash": record_hash, "count": int(anchor.get("count", 0)) + 1,
+                    "updated": datetime.now(timezone.utc).isoformat()}
+            path = self._anchor_path(jsonl_path)
+            path.parent.mkdir(parents=True, exist_ok=True)
+            temp = path.with_suffix(".tmp")
+            temp.write_text(json.dumps(data), encoding="utf-8")
+            os.replace(temp, path)
+        except OSError:
+            pass  # the anchor only adds a check; never block saving evidence
 
     def _last_chain_hash(self, jsonl_path: Path) -> str:
         if not jsonl_path.exists():
@@ -267,24 +332,41 @@ class VaultStorage:
             return record
         chained = dict(record)
         prev_hash = self._last_chain_hash(jsonl_path)
+        chained["chain_alg"] = self.CHAIN_ALG
         chained["prev_hash"] = prev_hash
-        chained["record_hash"] = self._compute_record_hash(chained, prev_hash)
+        chained["record_hash"] = self._compute_record_hash(chained, prev_hash, self._chain_key())
         return chained
 
+    def _after_chained_write(self, chained: dict, jsonl_path: Path) -> None:
+        if isinstance(chained.get("record_hash"), str):
+            self._write_anchor(jsonl_path, chained["record_hash"])
+
     def verify_hash_chain(self) -> tuple[bool, int, str]:
-        """Verify the SHA-256 hash chain in events.jsonl for tamper detection."""
+        """Verify the hash chain in events.jsonl for tamper detection.
+
+        Catches edited records, records inserted or removed in the middle,
+        unchained records slipped in after the chain began, and records cut
+        off the end (using the newest-record anchor kept on this computer).
+        """
         status = self.status()
         if not status.available or not status.vault_path:
             return False, 0, status.reason or "Vault is unavailable."
         jsonl_path = Path(status.vault_path) / "logs" / "events.jsonl"
+        anchor = self._read_anchor(jsonl_path)
         if not jsonl_path.exists():
+            if anchor:
+                return False, 0, "The event log is missing, but this computer recorded events in it before."
             return True, 0, "No events logged yet."
         try:
             lines = jsonl_path.read_text(encoding="utf-8").splitlines()
         except OSError as exc:
             return False, 0, f"Could not read events.jsonl: {exc}"
+        key: bytes | None = None
         expected_prev = "GENESIS"
         checked = 0
+        chain_started = False
+        signed_started = False
+        seen_hashes: set[str] = set()
         for index, raw in enumerate(lines, start=1):
             if not raw.strip():
                 continue
@@ -295,17 +377,39 @@ class VaultStorage:
             if not isinstance(data, dict):
                 return False, checked, f"Non-object entry on line {index}."
             if "record_hash" not in data:
+                if chain_started:
+                    return False, checked, (f"Tampering detected at line {index} (event {data.get('event_id', '?')}): "
+                                            "an unprotected record was added after protection began.")
                 # Legacy unchained entry before hash_chain was enabled.
                 continue
+            chain_started = True
             actual_prev = data.get("prev_hash")
             actual_hash = data.get("record_hash")
             if actual_prev != expected_prev:
                 return False, checked, f"Hash chain broken at line {index} (event {data.get('event_id', '?')}): prev_hash mismatch."
-            computed = self._compute_record_hash(data, expected_prev)
-            if actual_hash != computed:
+            alg = data.get("chain_alg")
+            if alg == self.CHAIN_ALG:
+                signed_started = True
+                if key is None:
+                    key_path = self.state_dir / self.CHAIN_KEY_NAME
+                    if not key_path.is_file():
+                        return True, checked, (f"Verified {checked} record(s). The rest were signed on another computer, "
+                                               "so only that computer can check them.")
+                    key = self._chain_key()
+                computed = self._compute_record_hash(data, expected_prev, key)
+            elif alg is None and not signed_started:
+                computed = self._compute_record_hash(data, expected_prev)
+            else:
+                return False, checked, (f"Tampering detected at line {index} (event {data.get('event_id', '?')}): "
+                                        "the record's protection was changed.")
+            if not isinstance(actual_hash, str) or not hmac.compare_digest(actual_hash, computed):
                 return False, checked, f"Tampering detected at line {index} (event {data.get('event_id', '?')}): record_hash mismatch."
+            seen_hashes.add(actual_hash)
             expected_prev = actual_hash
             checked += 1
+        if anchor and anchor["record_hash"] not in seen_hashes:
+            return False, checked, ("Records are missing from the end of the event log: the newest event this computer "
+                                    "saved is no longer there.")
         return True, checked, f"Verified {checked} hash-chained record(s) with no tampering detected."
 
     def prune_captures(self) -> tuple[int, int]:
@@ -930,6 +1034,7 @@ class VaultStorage:
                 handle.write(line)
                 handle.flush()
                 os.fsync(handle.fileno())
+            self._after_chained_write(chained, jsonl_path)
             csv_path = logs / "events.csv"
             write_header = not csv_path.exists() or csv_path.stat().st_size == 0
             buffer = io.StringIO(newline="")
@@ -966,6 +1071,7 @@ class VaultStorage:
                 # from it after interruption between the following appends.
                 line = json.dumps(chained, ensure_ascii=False, separators=(",", ":"), default=str).encode("utf-8") + b"\n"
                 self._append_bytes_at(logs_fd, "events.jsonl", line)
+                self._after_chained_write(chained, root / "logs" / "events.jsonl")
                 csv_path_exists = False
                 try:
                     csv_stat = os.stat("events.csv", dir_fd=logs_fd, follow_symlinks=False)
@@ -998,6 +1104,7 @@ class VaultStorage:
 
         line = json.dumps(chained, ensure_ascii=False, separators=(",", ":"), default=str).encode("utf-8") + b"\n"
         self._windows_write_bytes(logs / "events.jsonl", line, current, exclusive=False, append=True)
+        self._after_chained_write(chained, logs / "events.jsonl")
         header_buffer = io.StringIO(newline="")
         csv.DictWriter(header_buffer, fieldnames=CSV_FIELDS, extrasaction="ignore").writeheader()
         row_buffer = io.StringIO(newline="")

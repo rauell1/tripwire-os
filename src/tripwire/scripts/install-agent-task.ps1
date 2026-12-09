@@ -98,21 +98,41 @@ if ($canReadSecurity) {
 
 if ($doGroup -or $doAudit) {
     $quotedAccount = $account.Replace("'", "''")
+    $journalHelpers = (Join-Path $PSScriptRoot 'TripWire-Journal.ps1').Replace("'", "''")
+    $memberSid = ([Security.Principal.WindowsIdentity]::GetCurrent()).User.Value
+    # Every change made below is recorded first in the TripWire change journal,
+    # so TripWire > Settings > Undo changes can put it back.
     $elevated = @"
 `$ErrorActionPreference = 'Continue'
+. '$journalHelpers'
 if (`$$doGroup) {
+    `$id = Add-TripWireJournalEntry -Kind 'group_member' -Description 'Allow $quotedAccount to read the Windows Security log (Event Log Readers)' -Data @{ group_sid = 'S-1-5-32-573'; member_sid = '$memberSid' }
     try {
-        Add-LocalGroupMember -SID 'S-1-5-32-573' -Member '$quotedAccount' -ErrorAction Stop
+        Add-LocalGroupMember -SID 'S-1-5-32-573' -Member '$memberSid' -ErrorAction Stop
+        Set-TripWireJournalEntryStatus -Id `$id -Status 'active'
         Write-Host 'Added $quotedAccount to Event Log Readers.' -ForegroundColor Green
     } catch {
-        if (`$_.FullyQualifiedErrorId -like '*MemberExists*') { Write-Host 'Already a member of Event Log Readers.' -ForegroundColor Green }
-        else { Write-Host ('Could not add group membership: ' + `$_.Exception.Message) -ForegroundColor Red }
+        if (`$_.FullyQualifiedErrorId -like '*MemberExists*') {
+            # It was already there before TripWire, so restore must leave it alone.
+            Set-TripWireJournalEntryStatus -Id `$id -Status 'not_applied' -Note 'Already a member before TripWire.'
+            Write-Host 'Already a member of Event Log Readers.' -ForegroundColor Green
+        } else {
+            Set-TripWireJournalEntryStatus -Id `$id -Status 'not_applied' -Note `$_.Exception.Message
+            Write-Host ('Could not add group membership: ' + `$_.Exception.Message) -ForegroundColor Red
+        }
     }
 }
 if (`$$doAudit) {
     # Logon (4624/4625) and Other Logon/Logoff Events (4800/4801), by GUID so it works in every language.
-    auditpol.exe /set /subcategory:'{0CCE9215-69AE-11D9-BED3-505054503030}' /success:enable /failure:enable
-    auditpol.exe /set /subcategory:'{0CCE921C-69AE-11D9-BED3-505054503030}' /success:enable /failure:enable
+    foreach (`$guid in @('{0CCE9215-69AE-11D9-BED3-505054503030}', '{0CCE921C-69AE-11D9-BED3-505054503030}')) {
+        `$before = Get-TripWireAuditSetting -Guid `$guid
+        if (`$null -eq `$before) { Write-Host "Could not read audit setting `$guid; left unchanged." -ForegroundColor Yellow; continue }
+        if (`$before -eq 3) { continue }
+        `$id = Add-TripWireJournalEntry -Kind 'audit_policy' -Description 'Windows sign-in auditing' -Data @{ guid = `$guid; original_setting = [int]`$before; new_setting = 3 }
+        if (Set-TripWireAuditSetting -Guid `$guid -Setting 3) { Set-TripWireJournalEntryStatus -Id `$id -Status 'active' }
+        else { Set-TripWireJournalEntryStatus -Id `$id -Status 'not_applied' -Note 'auditpol failed' }
+    }
+    Write-Host 'Sign-in auditing is on.' -ForegroundColor Green
 }
 Read-Host 'Press Enter to close this administrator window' | Out-Null
 "@

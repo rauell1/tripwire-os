@@ -10,6 +10,7 @@ import os
 import platform
 import signal
 import sys
+import tempfile
 import threading
 from datetime import datetime, timezone
 from pathlib import Path
@@ -88,6 +89,10 @@ def build_parser() -> argparse.ArgumentParser:
     srv_start.add_argument("--port", type=int, default=8787, help="TCP port (default: 8787).")
     srv_start.add_argument("--data-dir", default=None, help="Directory for SQLite database and uploaded images.")
     srv_start.add_argument("--secure-cookies", action="store_true", help="Set Secure flag on session cookies (use behind HTTPS).")
+    srv_start.add_argument("--tls-cert", default=None, help="TLS certificate file (PEM) to serve HTTPS directly.")
+    srv_start.add_argument("--tls-key", default=None, help="TLS private key file (PEM) for --tls-cert.")
+    srv_start.add_argument("--allow-insecure-http", action="store_true",
+                           help="Allow plain HTTP on a non-local address (only on a network you fully trust).")
 
     srv_connect = server_sub.add_parser("connect", help="Configure this laptop to sync events/images to a Fleet Server.")
     srv_connect.add_argument("--url", required=True, help="Fleet Server base URL (e.g. https://tripwire.company.com).")
@@ -107,6 +112,25 @@ def build_parser() -> argparse.ArgumentParser:
 
     gui = subparsers.add_parser("gui", help="Open the TripWire OS desktop companion.")
     _add_config_argument(gui)
+
+    changes = subparsers.add_parser("changes", help="List every system setting TripWire changed on this computer.")
+    _add_config_argument(changes)
+    changes.add_argument("--json", action="store_true", help="Print machine-readable JSON.")
+
+    restore = subparsers.add_parser("restore", help="Put back every Windows setting TripWire changed (asks for administrator rights).")
+    _add_config_argument(restore)
+    restore.add_argument("--turn-off-bitlocker", action="store_true",
+                         help="Also turn off disk encryption if TripWire turned it on (not recommended; files are kept).")
+    restore.add_argument("--decrypt-vault", action="store_true", help="Also decrypt the USB vault drive if TripWire encrypted it.")
+    restore.add_argument("--dry-run", action="store_true", help="Show what would be undone without changing anything.")
+
+    uninstall = subparsers.add_parser("uninstall", help="Undo every change and stop TripWire from starting. Settings and evidence are kept.")
+    _add_config_argument(uninstall)
+    uninstall.add_argument("--turn-off-bitlocker", action="store_true", help="Also turn off disk encryption (not recommended).")
+    uninstall.add_argument("--decrypt-vault", action="store_true", help="Also decrypt the USB vault drive.")
+    uninstall.add_argument("--delete-data", action="store_true",
+                           help="Also delete TripWire settings and the evidence stored on this computer (never a USB vault).")
+    uninstall.add_argument("--yes", action="store_true", help="Do not ask for confirmation.")
 
     update = subparsers.add_parser("update", help="Check for or install SHA-256 verified updates from GitHub Releases.")
     _add_config_argument(update)
@@ -334,6 +358,90 @@ def _run_protection_check(as_json: bool) -> int:
     return 0
 
 
+def _run_changes_command(args: argparse.Namespace) -> int:
+    from .core.changes import (
+        RestoreOptions,
+        describe_for_cli,
+        load_journal,
+        read_restore_results,
+        remove_user_footprint,
+        restore_script_arguments,
+    )
+    from .hardening.bitlocker import ELEVATION_REFUSED, HardeningError, run_elevated_script_and_wait
+
+    journal = load_journal() if os.name == "nt" else None
+    if args.command == "changes":
+        if args.json:
+            entries = [{
+                "id": entry.id, "kind": entry.kind, "description": entry.description, "created": entry.created,
+                "status": entry.status, "note": entry.note,
+            } for entry in (journal.entries if journal else [])]
+            print(json.dumps({"journal": str(journal.path) if journal else None, "entries": entries}, indent=2))
+            return 0
+        if journal is None:
+            print("TripWire changes no system settings on this operating system. Use 'tripwire uninstall' to remove "
+                  "start at sign-in.")
+            return 0
+        print("\n".join(describe_for_cli(journal)))
+        return 0
+
+    uninstall = args.command == "uninstall"
+    if uninstall and not args.yes:
+        print("This undoes every setting TripWire changed and stops TripWire from starting.")
+        print("Your files are never touched. Disk encryption stays on unless you passed --turn-off-bitlocker.")
+        print("Settings and evidence are " + ("DELETED from this computer (a USB vault is kept)." if args.delete_data else "kept."))
+        try:
+            answer = input("Type YES to continue: ")
+        except EOFError:
+            answer = ""
+        if answer.strip() != "YES":
+            print("Cancelled. Nothing was changed.")
+            return 1
+    code = 0
+    if os.name == "nt":
+        options = RestoreOptions(turn_off_bitlocker=args.turn_off_bitlocker, decrypt_vault=args.decrypt_vault,
+                                 remove_task=uninstall)
+        handle, name = tempfile.mkstemp(prefix="tripwire-restore-", suffix=".json")
+        os.close(handle)
+        result_path = Path(name)
+        params = restore_script_arguments(options, result_path)
+        if getattr(args, "dry_run", False):
+            params = [item for item in params if item != "-Confirmed"] + ["-DryRun"]
+        if not options.decrypt_vault:
+            params.append("-NonInteractive")
+        try:
+            code = run_elevated_script_and_wait("restore-windows.ps1", params)
+        except HardeningError as exc:
+            print(str(exc), file=sys.stderr)
+            return 2
+        if code == ELEVATION_REFUSED:
+            print("Windows permission was not given, so nothing was changed.", file=sys.stderr)
+            return 2
+        for item in read_restore_results(result_path):
+            print(f"[{item.outcome}] {item.description}: {item.message}")
+        try:
+            result_path.unlink()
+        except OSError:
+            pass
+    if uninstall and code in (0, 4):
+        import time
+
+        from .core.instance import agent_is_running, request_agent_stop
+
+        try:
+            if agent_is_running(default_state_dir()):
+                request_agent_stop(default_state_dir())
+                deadline = time.monotonic() + 10
+                while time.monotonic() < deadline and agent_is_running(default_state_dir()):
+                    time.sleep(0.3)
+        except OSError:
+            pass
+        for item in remove_user_footprint(delete_data=args.delete_data,
+                                          config_path=Path(args.config).expanduser() if args.config else None):
+            print(f"[{item.outcome}] {item.description}: {item.message}")
+    return 0 if code == 0 else 4
+
+
 def _run_vault(args: argparse.Namespace, config: AppConfig) -> int:
     storage = VaultStorage(config.storage)
     if args.vault_command == "init":
@@ -386,7 +494,12 @@ def _run_server(args: argparse.Namespace, config_path: Path) -> int:
         from .server import run_fleet_server
 
         data_dir = Path(args.data_dir).expanduser() if args.data_dir else (default_state_dir() / "fleet-server")
-        run_fleet_server(host=args.host, port=args.port, data_dir=data_dir, secure_cookies=args.secure_cookies)
+        try:
+            run_fleet_server(host=args.host, port=args.port, data_dir=data_dir, secure_cookies=args.secure_cookies,
+                             tls_cert=args.tls_cert, tls_key=args.tls_key, allow_insecure_http=args.allow_insecure_http)
+        except ValueError as exc:
+            print(str(exc), file=sys.stderr)
+            return 2
         return 0
     config = load_config(config_path)
     if args.server_command == "connect":
@@ -474,7 +587,8 @@ def _run_update(args: argparse.Namespace) -> int:
         return 2
 
 
-_KNOWN_COMMANDS = {"init", "agent", "status", "protection-check", "vault", "autostart", "server", "test-event", "gui", "update"}
+_KNOWN_COMMANDS = {"init", "agent", "status", "protection-check", "vault", "autostart", "server", "test-event", "gui", "update",
+                   "changes", "restore", "uninstall"}
 
 
 def _normalize_frozen_argv(argv: list[str]) -> list[str]:
@@ -529,6 +643,8 @@ def main(argv: list[str] | None = None) -> int:
         if args.command == "server":
             config_path = Path(args.config).expanduser() if getattr(args, "config", None) else default_config_path()
             return _run_server(args, config_path)
+        if args.command in {"changes", "restore", "uninstall"}:
+            return _run_changes_command(args)
         if args.command == "autostart":
             config_path = Path(args.config).expanduser() if getattr(args, "config", None) else default_config_path()
             return _run_autostart(args, config_path)

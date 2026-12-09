@@ -38,7 +38,14 @@ from ..core.updater import (
     is_frozen_executable,
     select_asset_for_platform,
 )
-from ..hardening.bitlocker import HardeningError, launch_bitlocker_setup
+from ..hardening.bitlocker import (
+    HardeningError,
+    launch_bitlocker_setup,
+    launch_hardening,
+    launch_pin_setup,
+    launch_vault_encryption,
+)
+from ..hardening.checklist import BAD, FIX_BITLOCKER, FIX_GUIDE, FIX_IDLE, FIX_LOCKOUT, FIX_PIN, OK, UNKNOWN, WARN, Check, build_checklist, guide_text
 from ..hardening.profile import HostProtectionProfile, inspect_host
 from ..models import TripWireEvent
 from ..storage.vault import VaultStorage
@@ -1030,6 +1037,12 @@ class TripWireApp:
         body.header = header  # type: ignore[attr-defined]
         return body, header
 
+    def _auto_wrap(self, label: tk.Misc, parent: tk.Misc, margin: int = 4) -> tk.Misc:
+        """Wrap a label's text to the width it actually has, so no line is cut off."""
+        parent.bind("<Configure>", lambda e, lbl=label: lbl.configure(wraplength=max(self.px(120), e.width - self.px(margin))),
+                    add="+")
+        return label
+
     def _card(self, parent: tk.Misc, title: str, value_var: tk.StringVar) -> tuple[tk.Frame, tk.Label]:
         """A status card with a coloured top strip that follows the value's tone."""
         p = self.p
@@ -1677,6 +1690,12 @@ class TripWireApp:
                    command=self._quick_setup_storage).pack(side="left")
         ttk.Button(quick_actions, text="Open Vault Folder", command=self._open_vault).pack(side="left", padx=self.px(8))
         ttk.Button(quick_actions, text="Run Write Test", command=self._test_storage).pack(side="left", padx=self.px(4))
+        if os.name == "nt":
+            encrypt_row = ttk.Frame(quick_box)
+            encrypt_row.pack(fill="x", pady=(self.px(8), 0))
+            ttk.Button(encrypt_row, text="Encrypt the vault drive...", command=self._encrypt_vault_drive).pack(side="left")
+            ttk.Label(encrypt_row, text="A password protects the photos if the USB drive is lost.",
+                      style="Hint.TLabel").pack(side="left", padx=self.px(8))
 
         status_box, _ = self._section(tab, "Current vault status")
         self.storage_status_var = tk.StringVar(value="Checking...")
@@ -1709,6 +1728,39 @@ class TripWireApp:
         ttk.Button(adv_buttons, text="Create / verify vault folders", command=self._initialize_vault).pack(side="left", padx=self.px(8))
         self._apply_advanced_storage()
         self._scan_candidates()
+
+    def _encrypt_vault_drive(self) -> None:
+        mount = (self.config.storage.mount_path or "").strip()
+        letter = mount[:2].upper() if len(mount) >= 2 and mount[1] == ":" else ""
+        if self.config.storage.mode != "external" or not letter:
+            messagebox.showinfo("Encrypt the vault drive", "Set up an external USB vault first (choose the drive above "
+                                "and click 'Use Selected Drive & Set Up Vault').", parent=self.root)
+            return
+        message = (
+            f"Windows will encrypt the USB vault drive {letter} with BitLocker To Go.\n\n"
+            "Your files on it are kept. You choose a password; this PC opens the drive by itself, and other "
+            "computers ask for the password. Macs and Linux need extra software to read it.\n\n"
+            "First choose where to save the drive's recovery key. It must not be on the USB drive itself."
+        )
+        if not messagebox.askokcancel("Encrypt the vault drive", message, parent=self.root):
+            return
+        path = filedialog.asksaveasfilename(
+            title="Save the vault drive recovery key (not on the vault drive)",
+            defaultextension=".txt", initialfile="TripWire vault recovery key.txt",
+            filetypes=[("Text file", "*.txt")], parent=self.root,
+        )
+        if not path:
+            return
+        if Path(path).exists():
+            messagebox.showerror("Choose a new name", "That file already exists. Choose a new file name.", parent=self.root)
+            return
+        try:
+            launch_vault_encryption(letter, path)
+        except HardeningError as exc:
+            messagebox.showerror("Could not start", str(exc), parent=self.root)
+            return
+        messagebox.showinfo("Encrypt the vault drive", "Follow the steps in the window that opened. Nothing changes "
+                            "until you type ENCRYPT.", parent=self.root)
 
     def _toggle_advanced_storage(self) -> None:
         self._advanced_storage_open = not self._advanced_storage_open
@@ -1837,6 +1889,19 @@ class TripWireApp:
             self.prot_card_vars[key] = var
             self.prot_card_labels[key] = lbl
         self._card_row(cards, frames)
+
+        check_box, check_header = self._section(tab, "Protection checklist",
+                                                "If someone takes this laptop, what can they get into?")
+        self.protection_score_var = tk.StringVar(value="")
+        tk.Label(check_header, textvariable=self.protection_score_var, bg=self.p.surface, fg=self.p.text,
+                 font=F(11, "bold")).pack(side="right")
+        self.checklist_frame = ttk.Frame(check_box)
+        self.checklist_frame.pack(fill="x")
+        ttk.Label(self.checklist_frame, text="Checking...", style="Sub.TLabel").pack(anchor="w")
+        self._auto_wrap(ttk.Label(check_box, style="Hint.TLabel", wraplength=self.px(700), justify="left",
+                  text=("Every fix opens its own window, checks again, and asks you to confirm. Each one is recorded, "
+                        "so Settings > Undo changes can put it back. TripWire never changes the BIOS or your files.")
+                  ), check_box, 40).pack(anchor="w", pady=(self.px(8), 0))
 
         next_box, _ = self._section(tab, "What this means")
         self.protection_next_var = tk.StringVar(value="Running read-only hardware and OS checks...")
@@ -1988,6 +2053,8 @@ class TripWireApp:
                                         "to start or stop the agent, or to quit."),
                       style="Hint.TLabel", wraplength=self.px(760), justify="left").pack(anchor="w", pady=(self.px(4), 0))
 
+        self._build_changes_section(tab)
+
         help_box, _ = self._section(tab, "Help", pady=(0, 0))
         help_row = ttk.Frame(help_box)
         help_row.pack(anchor="w", fill="x", pady=(0, self.px(10)))
@@ -2008,6 +2075,81 @@ class TripWireApp:
         for index, (keys, action) in enumerate(shortcuts, start=1):
             ttk.Label(grid, text=keys, font=M(9)).grid(row=index, column=0, sticky="w", padx=(0, self.px(18)))
             ttk.Label(grid, text=action, style="Sub.TLabel").grid(row=index, column=1, sticky="w")
+
+    def _build_changes_section(self, tab: tk.Misc) -> None:
+        box, _ = self._section(tab, "Changes TripWire made to this computer",
+                               "Everything can be put back")
+        self.changes_var = tk.StringVar(value="")
+        self._auto_wrap(ttk.Label(box, textvariable=self.changes_var, wraplength=self.px(700), justify="left"), box, 40).pack(anchor="w")
+        row = ttk.Frame(box)
+        row.pack(fill="x", pady=(self.px(10), 0))
+        ttk.Button(row, text="Undo changes...", command=lambda: self._open_undo(uninstall=False)).pack(side="left")
+        ttk.Button(row, text="Remove TripWire from this computer...",
+                   command=lambda: self._open_undo(uninstall=True)).pack(side="left", padx=self.px(8))
+        hint = ("Undo puts back every Windows setting TripWire changed and keeps disk encryption on unless you choose "
+                "otherwise. Remove does the same and stops TripWire from starting. Your files and evidence are kept.")
+        if os.name == "nt":
+            hint += (" Even if the app is deleted, double-click C:\\ProgramData\\TripWire\\TripWire-Restore.cmd "
+                     "to undo everything.")
+        self._auto_wrap(ttk.Label(box, text=hint, style="Hint.TLabel", wraplength=self.px(700), justify="left"), box, 40).pack(
+            anchor="w", pady=(self.px(8), 0))
+        self.refresh_changes_list()
+
+    def refresh_changes_list(self) -> None:
+        if not hasattr(self, "changes_var"):
+            return
+        from ..core.changes import load_journal
+
+        if os.name != "nt":
+            self.changes_var.set("On this system TripWire changes no system settings. It only adds start at sign-in "
+                                 "(if you turned it on) and keeps its settings and evidence in your user folder.")
+            return
+        journal = load_journal()
+        lines = []
+        if journal.error:
+            lines.append(journal.error)
+        for entry in journal.entries:
+            if entry.status == "not_applied":
+                continue
+            lines.append(f"\u2022 {entry.description}: {entry.status_label}")
+        if not lines:
+            lines.append("None yet. TripWire has not changed any Windows settings on this computer.")
+        self.changes_var.set("\n".join(lines))
+
+    def _open_undo(self, *, uninstall: bool) -> None:
+        from .undo import UndoDialog
+
+        UndoDialog(self, uninstall=uninstall)
+
+    def stop_agent_for_uninstall(self) -> None:
+        """Stop every agent before its files are removed (safe to call from a worker thread)."""
+        try:
+            if agent_is_running(self.state_dir) or (self.agent_process is not None and self.agent_process.poll() is None):
+                request_agent_stop(self.state_dir)
+                deadline = time.monotonic() + 10
+                while time.monotonic() < deadline and agent_is_running(self.state_dir):
+                    time.sleep(0.3)
+        except OSError:
+            pass
+        if self.agent_process is not None and self.agent_process.poll() is None:
+            try:
+                self.agent_process.wait(timeout=5)
+            except subprocess.TimeoutExpired:
+                try:
+                    self.agent_process.terminate()
+                except OSError:
+                    pass
+        try:
+            self._close_agent_log_handle()  # Windows cannot delete a log file that is still open
+        except Exception:
+            pass
+
+    def quit_after_uninstall(self) -> None:
+        if self._tray is not None:
+            self._tray.stop()
+            self._tray = None
+        self._close_agent_log_handle()
+        self.root.destroy()
 
     def _save_alert_setting(self) -> None:
         self.config.alerts.desktop_notifications = bool(self.desktop_alerts_var.get())
@@ -3360,6 +3502,7 @@ class TripWireApp:
                     self.prot_card_vars[key].set(text)
                     self._set_card_tone(self.prot_card_labels[key], tone)
             self.protection_next_var.set(protection_next_step_text(profile, can_enable))
+            self._render_checklist(profile)
             if os.name == "nt":
                 self.relaunch_admin_button.configure(state="disabled" if profile.administrator else "normal")
         else:
@@ -3422,6 +3565,97 @@ class TripWireApp:
             "TripWire never modifies firmware settings automatically."
         )
         messagebox.showinfo("Manual BIOS / UEFI checklist", checklist, parent=self.root)
+
+    def _render_checklist(self, profile: HostProtectionProfile) -> None:
+        for child in self.checklist_frame.winfo_children():
+            child.destroy()
+        checklist = build_checklist(profile)
+        score = checklist.score
+        self.protection_score_var.set(f"{checklist.grade()}  {score}/100" if score is not None else checklist.grade())
+        p = self.p
+        tones = {OK: (p.ok, "OK"), WARN: (p.warn, "Improve"), BAD: (p.bad, "Fix"), UNKNOWN: (p.text_subtle, "Unknown")}
+        self.checklist_frame.columnconfigure(1, weight=1)
+        for index, check in enumerate(checklist.checks):
+            colour, word = tones.get(check.status, (p.text_subtle, check.status))
+            tk.Label(self.checklist_frame, text=word, bg=p.surface, fg=colour, font=F(9, "bold"), width=8,
+                     anchor="w").grid(row=index, column=0, sticky="nw", pady=self.px(4))
+            text = ttk.Frame(self.checklist_frame)
+            text.grid(row=index, column=1, sticky="ew", pady=self.px(4))
+            ttk.Label(text, text=check.title, style="Strong.TLabel").pack(anchor="w")
+            self._auto_wrap(ttk.Label(text, text=check.detail, style="Sub.TLabel", wraplength=self.px(480), justify="left"),
+                            text).pack(anchor="w", fill="x")
+            if check.fix and check.fix_label and (check.fix == FIX_GUIDE or os.name == "nt"):
+                ttk.Button(self.checklist_frame, text=check.fix_label,
+                           style="Accent.TButton" if check.status == BAD and check.fix != FIX_GUIDE else "TButton",
+                           command=lambda c=check: self._run_protection_fix(c)).grid(
+                    row=index, column=2, sticky="ne", padx=(self.px(8), 0), pady=self.px(4))
+
+    def _run_protection_fix(self, check: Check) -> None:
+        if check.fix == FIX_GUIDE:
+            messagebox.showinfo(check.title, guide_text(check), parent=self.root)
+        elif check.fix == FIX_BITLOCKER:
+            self._start_bitlocker()
+        elif check.fix == FIX_PIN:
+            self._start_pin()
+        elif check.fix == FIX_LOCKOUT:
+            self._start_hardening(
+                "LockoutPolicy", "Turn on wrong password lockout?",
+                "After 10 wrong passwords in a row, Windows pauses sign-in for 15 minutes. It never locks you out for good.\n\n"
+                "Windows will ask for permission, then a window asks you to type LOCKOUT to confirm.")
+        elif check.fix == FIX_IDLE:
+            self._start_hardening(
+                "IdleLock", "Lock the screen when idle?",
+                "Windows locks the screen after 5 minutes without use. Nothing is closed; you sign in again to carry on.\n\n"
+                "Windows will ask for permission, then a window asks you to type IDLE LOCK to confirm.")
+
+    def _start_hardening(self, action: str, title: str, message: str) -> None:
+        if not messagebox.askyesno(title, message + "\n\nYou can undo it any time in Settings > Undo changes.", parent=self.root):
+            return
+        try:
+            launch_hardening(action)
+        except HardeningError as exc:
+            messagebox.showerror("Could not start", str(exc), parent=self.root)
+            return
+        self.root.after(15000, self._refresh_protection)
+
+    def _start_pin(self) -> None:
+        profile = self.profile
+        if os.name != "nt" or profile is None:
+            return
+        if profile.is_tablet:
+            messagebox.showwarning("Startup PIN", "This is a tablet. The PIN screen has no on-screen keyboard, so TripWire "
+                                   "will not add a PIN.", parent=self.root)
+            return
+        message = (
+            "With a startup PIN, Windows asks for it before it loads, every time the laptop starts.\n\n"
+            "Before you start, have your 48-digit BitLocker recovery key ready (aka.ms/myrecoverykey, a saved file "
+            "or paper). You will type its first 6 digits to prove you have it. If you ever forget the PIN, press Esc "
+            "at the PIN screen and type the recovery key.\n\n"
+            "Do you want to save a fresh copy of the recovery key to a USB drive first? (Recommended)"
+        )
+        answer = messagebox.askyesnocancel("Add a startup PIN", message, parent=self.root)
+        if answer is None:
+            return
+        backup: str | None = None
+        if answer:
+            backup = filedialog.asksaveasfilename(
+                title="Save the recovery key on a USB drive (not the Windows drive)",
+                defaultextension=".txt", initialfile="BitLocker recovery key.txt",
+                filetypes=[("Text file", "*.txt")], parent=self.root,
+            ) or None
+            if not backup:
+                return
+            if Path(backup).exists():
+                messagebox.showerror("Choose a new name", "That file already exists. Choose a new file name.", parent=self.root)
+                return
+        try:
+            launch_pin_setup(backup)
+        except HardeningError as exc:
+            messagebox.showerror("Could not start", str(exc), parent=self.root)
+            return
+        messagebox.showinfo("Startup PIN", "Follow the steps in the window that opened. Nothing changes until you type "
+                            "ADD PIN at the end.", parent=self.root)
+        self.root.after(20000, self._refresh_protection)
 
     # ------------------------------------------------------------------
     # Setup guide

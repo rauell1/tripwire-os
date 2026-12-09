@@ -35,6 +35,14 @@ class HostProtectionProfile:
     secure_boot: bool | None = None
     filevault_state: str | None = None
     luks_observation: str | None = None
+    # Windows protection checks (None means it could not be read).
+    bitlocker_protectors: list[str] | None = None  # needs administrator rights
+    chassis_types: list[int] = field(default_factory=list)
+    lockout_threshold: int | None = None
+    idle_lock_seconds: int | None = None
+    screen_saver_lock_seconds: int | None = None
+    accounts_without_password: list[str] | None = None
+    kernel_dma_protection: bool | None = None
     notes: list[str] = field(default_factory=list)
     guidance: list[str] = field(default_factory=list)
 
@@ -55,6 +63,13 @@ class HostProtectionProfile:
                       f"Encryption progress: {self.encryption_percent if self.encryption_percent is not None else 'unknown'}%",
                       f"TPM present/ready: {self._yes_no(self.tpm_present)} / {self._yes_no(self.tpm_ready)}",
                       f"Secure Boot: {self._yes_no(self.secure_boot)}"]
+            if self.bitlocker_protectors is not None:
+                lines.append(f"BitLocker unlock methods: {', '.join(self.bitlocker_protectors) or 'none'}")
+            lines += [f"Account lockout after: {self.lockout_threshold if self.lockout_threshold else 'never' if self.lockout_threshold == 0 else 'unknown'} wrong passwords",
+                      f"Idle lock: {self._seconds(self.effective_idle_lock_seconds)}",
+                      f"Kernel DMA Protection: {self._yes_no(self.kernel_dma_protection)}"]
+            if self.accounts_without_password:
+                lines.append("Accounts that may have no password: " + ", ".join(self.accounts_without_password))
         elif self.os_name == "Darwin":
             lines.append(f"FileVault: {self.filevault_state or 'unknown'}")
         elif self.os_name == "Linux":
@@ -66,6 +81,35 @@ class HostProtectionProfile:
         lines.append("Guidance:")
         lines.extend(f"  • {item}" for item in self.guidance)
         return "\n".join(lines)
+
+    @property
+    def effective_idle_lock_seconds(self) -> int | None:
+        """The shortest idle time after which Windows locks the screen."""
+        values = [value for value in (self.idle_lock_seconds, self.screen_saver_lock_seconds) if value]
+        if values:
+            return min(values)
+        if self.idle_lock_seconds is None and self.screen_saver_lock_seconds is None:
+            return None
+        return 0
+
+    @property
+    def has_startup_pin(self) -> bool | None:
+        if self.bitlocker_protectors is None:
+            return None
+        return any("pin" in item.casefold() for item in self.bitlocker_protectors)
+
+    @property
+    def is_tablet(self) -> bool:
+        # 30 Tablet, 32 Detachable: no keyboard at the pre-boot PIN screen.
+        return any(item in (30, 32) for item in self.chassis_types)
+
+    @staticmethod
+    def _seconds(value: int | None) -> str:
+        if value is None:
+            return "unknown"
+        if value == 0:
+            return "off"
+        return f"{value // 60} min" if value >= 60 else f"{value} s"
 
     @staticmethod
     def _yes_no(value: bool | None) -> str:
@@ -95,12 +139,40 @@ try {
     $protection = [string]$volume.ProtectionStatus
     $percent = [int]$volume.EncryptionPercentage
   }
-} catch { $volumeStatus = 'Unknown: ' + $_.Exception.Message }
+} catch { $volumeStatus = $null }
+$protectors = $null
+if ($admin -and $volume) { try { $protectors = @($volume.KeyProtector | ForEach-Object { [string]$_.KeyProtectorType }) } catch {} }
+if (-not $volumeStatus) {
+  # Without administrator rights, File Explorer's own BitLocker column still works.
+  try {
+    $shellValue = (New-Object -ComObject Shell.Application).NameSpace(17).ParseName($env:SystemDrive).ExtendedProperty('System.Volume.BitLockerProtection')
+    $volumeStatus = switch ([int]$shellValue) { 1 {'FullyEncrypted'} 2 {'FullyDecrypted'} 3 {'EncryptionInProgress'} 4 {'DecryptionInProgress'} 5 {'FullyEncrypted'} 6 {'FullyEncrypted'} default { $null } }
+    $protection = switch ([int]$shellValue) { 1 {'On'} 2 {'Off'} 5 {'Off'} 6 {'On'} default { $null } }
+  } catch {}
+}
+$chassis = @()
+try { $chassis = @((Get-CimInstance -ClassName Win32_SystemEnclosure -ErrorAction Stop).ChassisTypes | ForEach-Object { [int]$_ }) } catch {}
+$lockout = $null
+try { $lockout = [int]([ADSI]"WinNT://$env:COMPUTERNAME").MaxBadPasswordsAllowed.Value } catch {}
+$idle = $null
+try {
+  $value = (Get-ItemProperty 'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Policies\System' -Name InactivityTimeoutSecs -ErrorAction Stop).InactivityTimeoutSecs
+  $idle = [int]$value
+} catch { $idle = 0 }
+$saver = 0
+try {
+  $desktop = Get-ItemProperty 'HKCU:\Control Panel\Desktop' -ErrorAction Stop
+  if ([string]$desktop.ScreenSaveActive -eq '1' -and [string]$desktop.ScreenSaverIsSecure -eq '1') { $saver = [int]$desktop.ScreenSaveTimeOut }
+} catch {}
+$noPassword = $null
+try { $noPassword = @(Get-LocalUser -ErrorAction Stop | Where-Object { $_.Enabled -and -not $_.PasswordRequired } | ForEach-Object { [string]$_.Name }) } catch {}
 [pscustomobject]@{
   Manufacturer = [string]$computer.Manufacturer; Model = [string]$computer.Model
   EditionId = $editionId; Admin = [bool]$admin; BitLockerSupported = [bool]($bitLockerCommandsAvailable -and $editionSupported)
   VolumeStatus = $volumeStatus; ProtectionStatus = $protection; EncryptionPercentage = $percent
   TpmPresent = $tpmPresent; TpmReady = $tpmReady; SecureBoot = $secureBoot
+  Protectors = $protectors; Chassis = $chassis; Lockout = $lockout; IdleSeconds = $idle; SaverSeconds = $saver
+  NoPassword = $noPassword
 } | ConvertTo-Json -Compress -Depth 4
 '''
 
@@ -160,6 +232,8 @@ def _windows_profile() -> HostProtectionProfile:
     profile.tpm_present = data.get("TpmPresent") if isinstance(data.get("TpmPresent"), bool) else None
     profile.tpm_ready = data.get("TpmReady") if isinstance(data.get("TpmReady"), bool) else None
     profile.secure_boot = data.get("SecureBoot") if isinstance(data.get("SecureBoot"), bool) else None
+    apply_windows_checks(profile, data)
+    profile.kernel_dma_protection = _kernel_dma_protection()
     edition_key = (profile.windows_edition or "").casefold()
     if "home" in edition_key or edition_key.startswith("core"):
         profile.notes.append("This Windows edition commonly does not expose the full BitLocker management workflow.")
@@ -170,6 +244,56 @@ def _windows_profile() -> HostProtectionProfile:
         profile.notes.append("TPM is missing or not ready; the guided TPM-protector workflow will refuse to continue.")
         profile.guidance.insert(0, "Check TPM availability in UEFI/vendor settings; do not clear or reset TPM as a troubleshooting shortcut.")
     return profile
+
+
+def _int_or_none(value: Any) -> int | None:
+    if isinstance(value, bool):
+        return None
+    try:
+        return int(value)
+    except (TypeError, ValueError):
+        return None
+
+
+def _string_list(value: Any) -> list[str] | None:
+    if value is None:
+        return None
+    if isinstance(value, str):  # PowerShell turns a one-item list into a string
+        return [value]
+    if isinstance(value, list):
+        return [str(item) for item in value if item is not None]
+    return None
+
+
+def apply_windows_checks(profile: HostProtectionProfile, data: dict[str, Any]) -> None:
+    """Copy the extra Windows checks from the PowerShell report (pure, testable)."""
+    profile.bitlocker_protectors = _string_list(data.get("Protectors"))
+    chassis = data.get("Chassis")
+    if isinstance(chassis, (int, str)):
+        chassis = [chassis]
+    profile.chassis_types = [number for number in (_int_or_none(item) for item in (chassis or [])) if number is not None]
+    profile.lockout_threshold = _int_or_none(data.get("Lockout"))
+    profile.idle_lock_seconds = _int_or_none(data.get("IdleSeconds"))
+    profile.screen_saver_lock_seconds = _int_or_none(data.get("SaverSeconds"))
+    profile.accounts_without_password = _string_list(data.get("NoPassword"))
+
+
+def _kernel_dma_protection() -> bool | None:
+    """Ask Windows whether Kernel DMA Protection is on (read-only)."""
+    if os.name != "nt":
+        return None
+    try:
+        import ctypes
+
+        value = ctypes.c_ubyte(0)
+        returned = ctypes.c_ulong(0)
+        # 202 = SystemDmaGuardPolicyInformation; the answer is one byte (0 or 1).
+        status = ctypes.windll.ntdll.NtQuerySystemInformation(202, ctypes.byref(value), ctypes.sizeof(value), ctypes.byref(returned))
+        if status != 0:
+            return None
+        return bool(value.value)
+    except Exception:
+        return None
 
 
 def _linux_profile() -> HostProtectionProfile:

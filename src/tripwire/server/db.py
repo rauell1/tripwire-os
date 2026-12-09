@@ -544,8 +544,20 @@ class FleetDatabase:
             "created_at": now,
         }
 
+    # A lock command that was not collected within this time is not sent any
+    # more: a laptop that comes back online days later should not lock itself
+    # for an old reason.
+    COMMAND_EXPIRY = timedelta(hours=1)
+
     def pending_commands(self, device_id: str) -> list[dict[str, Any]]:
+        cutoff = _iso(_utc_now() - self.COMMAND_EXPIRY)
         with self._lock:
+            self._conn.execute(
+                "UPDATE commands SET status = 'expired', result_message = 'Not collected within 1 hour.' "
+                "WHERE device_id = ? AND status = 'pending' AND created_at < ?",
+                (device_id, cutoff),
+            )
+            self._conn.commit()
             rows = self._conn.execute(
                 """
                 SELECT command_id, command_type, issued_by, reason, created_at
