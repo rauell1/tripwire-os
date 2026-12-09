@@ -5,7 +5,7 @@ There are two ways to use a phone with TripWire:
 1. **Open the Fleet Console on your phone.** The server runs on a PC, and you open its web page on the phone to see alerts and photos or lock a laptop.
 2. **Run the Fleet Server on the phone itself.** The phone becomes the server, and your laptops send their alerts to it. You do not need a second computer that stays on.
 
-Both work from v1.7.1. The Fleet Console fits a phone screen: each table becomes a list of cards, and the buttons are big enough to tap.
+Both work from v1.7.1. From v1.8.0 laptops pair with a short code, and you can also get alerts on your phone without any server: see [PHONE-ALERTS.md](PHONE-ALERTS.md). The Fleet Console fits a phone screen: each table becomes a list of cards, and the buttons are big enough to tap.
 
 ## Option 1: open the Fleet Console on your phone
 
@@ -31,7 +31,7 @@ This uses Termux, a free app that runs Linux programs on Android. TripWire's ser
    ```
 3. Install TripWire from the release page:
    ```bash
-   pip install https://github.com/rauell1/tripwire-os/releases/download/v1.7.1/tripwire_os-1.7.1-py3-none-any.whl
+   pip install https://github.com/rauell1/tripwire-os/releases/download/v1.8.0/tripwire_os-1.8.0-py3-none-any.whl
    ```
 
 ### Start the server
@@ -47,11 +47,11 @@ The server shows the address to use, for example `http://192.168.1.50:8787`, and
 
 ### Connect each laptop
 
-1. On the laptop, open the Fleet Console address in a browser and sign in. Doing this on the laptop lets you copy and paste the long token.
-2. Press **+ Enroll Laptop**, give it a name, and press **Copy Command**.
-3. In the TripWire app, go to **Storage**, press **Paste connect command**, then **Test connection**. When it says **OK**, press **Save Vault & Server Settings**. You can also paste the command into a terminal instead.
+1. In the Fleet Console on the phone, press **+ Enroll Laptop**, give the laptop a name and press **Add laptop**. It shows a pairing code such as `K7QX-M2PW`, the server address and a QR code.
+2. In the TripWire app on the laptop, go to **Storage** and press **Pair with code**. Type the server address and the code. Or press **Scan QR code** and hold the phone up to the laptop's webcam.
+3. The app pairs, tests the connection and saves the settings. Restart the agent if it is already running.
 
-The command includes `--allow-insecure-http` when the server uses plain `http://` on your home network. Without it, a laptop refuses to send its token unencrypted. Even with it, a laptop still refuses plain `http://` to any public internet address.
+The code works once and only for 15 minutes. Press **Pair again** next to a laptop to make a new one. When the server address starts with plain `http://`, pairing turns on **Allow plain http:// on my home network** for you. Even then, a laptop refuses plain `http://` to any public internet address.
 
 ### Keep the address the same
 

@@ -19,7 +19,7 @@ from tkinter import filedialog, messagebox, ttk
 from typing import Any, Callable
 
 from .. import __version__
-from ..config import MonitorSettings, default_config_path, default_state_dir, load_config, save_config
+from ..config import ConfigError, MonitorSettings, default_config_path, default_state_dir, load_config, save_config
 from ..core.camera import CameraCapture
 from ..core.instance import agent_is_running, clear_stop_request, read_agent_status, request_agent_stop
 from ..core.assets import asset_path
@@ -124,7 +124,7 @@ NAV_PAGES: list[tuple[str, str, str]] = [
     ("evidence", "Evidence", "Browse detected login attempts, USB events, and captured photos"),
     ("protection", "Protection", "Inspect BitLocker, TPM, Secure Boot, FileVault, and LUKS readiness"),
     ("updates", "Updates", "Check GitHub Releases and install SHA-256 verified updates"),
-    ("settings", "Settings", "Appearance, desktop alerts, window behaviour, and help"),
+    ("settings", "Settings", "Appearance, desktop and phone alerts, window behaviour, and help"),
 ]
 
 
@@ -1637,6 +1637,8 @@ class TripWireApp:
         self.server_upload_images_var = tk.BooleanVar(value=self.config.server.upload_images)
         self.server_remote_lock_var = tk.BooleanVar(value=self.config.server.allow_remote_lock)
         self.server_insecure_http_var = tk.BooleanVar(value=self.config.server.allow_insecure_http)
+        self.server_alarm_var = tk.BooleanVar(value=self.config.server.allow_remote_alarm)
+        self.server_location_var = tk.BooleanVar(value=self.config.server.share_location)
         self.server_test_var = tk.StringVar(value="")
 
         mode_row = ttk.Frame(mode_box)
@@ -1669,14 +1671,22 @@ class TripWireApp:
         ttk.Checkbutton(srv_form, text="Allow authorized Fleet Server admins to remotely lock this laptop", variable=self.server_remote_lock_var).grid(
             row=5, column=0, columnspan=2, sticky="w", pady=self.px(2)
         )
+        ttk.Checkbutton(srv_form, text="Allow the Fleet Console to sound an alarm or show a message on this laptop",
+                        variable=self.server_alarm_var).grid(row=6, column=0, columnspan=2, sticky="w", pady=self.px(2))
+        ttk.Checkbutton(srv_form, text="Find my laptop: send this laptop's location and Wi-Fi name to the Fleet Server",
+                        variable=self.server_location_var).grid(row=7, column=0, columnspan=2, sticky="w", pady=self.px(2))
         ttk.Checkbutton(srv_form, text="Allow plain http:// on my home network (a server on a phone or PC at home; never for internet addresses)",
-                        variable=self.server_insecure_http_var).grid(row=6, column=0, columnspan=2, sticky="w", pady=self.px(2))
+                        variable=self.server_insecure_http_var).grid(row=8, column=0, columnspan=2, sticky="w", pady=self.px(2))
         srv_tools = ttk.Frame(srv_form)
-        srv_tools.grid(row=7, column=0, columnspan=2, sticky="w", pady=(self.px(4), 0))
-        ttk.Button(srv_tools, text="Paste connect command", command=self._paste_connect_command).pack(side="left")
-        ttk.Button(srv_tools, text="Test connection", command=self._test_server_connection).pack(side="left", padx=self.px(8))
+        srv_tools.grid(row=9, column=0, columnspan=2, sticky="w", pady=(self.px(4), 0))
+        ttk.Button(srv_tools, text="Pair with code...", style="Accent.TButton", command=self._open_pair_dialog).pack(side="left")
+        ttk.Button(srv_tools, text="Scan QR code", command=self._scan_pair_qr).pack(side="left", padx=(self.px(8), 0))
+        srv_tools2 = ttk.Frame(srv_form)
+        srv_tools2.grid(row=10, column=0, columnspan=2, sticky="w", pady=(self.px(6), 0))
+        ttk.Button(srv_tools2, text="Paste connect command", command=self._paste_connect_command).pack(side="left")
+        ttk.Button(srv_tools2, text="Test connection", command=self._test_server_connection).pack(side="left", padx=(self.px(8), 0))
         self._auto_wrap(ttk.Label(srv_form, textvariable=self.server_test_var, style="Hint.TLabel", justify="left"), srv_form, margin=8).grid(
-            row=8, column=0, columnspan=2, sticky="w", pady=(self.px(4), 0))
+            row=11, column=0, columnspan=2, sticky="w", pady=(self.px(4), 0))
         srv_form.columnconfigure(1, weight=1)
 
         mode_actions = ttk.Frame(mode_box)
@@ -2053,6 +2063,8 @@ class TripWireApp:
         self.alert_status_var = tk.StringVar(value="")
         ttk.Label(alert_row, textvariable=self.alert_status_var, style="Sub.TLabel").pack(side="left", padx=self.px(10))
 
+        self._build_phone_alerts_section(tab)
+
         if tray_supported():
             window_box, _ = self._section(tab, "Window")
             self.close_to_tray_var = tk.BooleanVar(value=self.ui_settings["close_to_tray"])
@@ -2161,6 +2173,231 @@ class TripWireApp:
             self._tray = None
         self._close_agent_log_handle()
         self.root.destroy()
+
+    # ---- Phone alerts ----------------------------------------------------
+    PHONE_STEPS = {
+        "ntfy": ("1. Install the free ntfy app on your phone (Play Store or App Store).\n"
+                 "2. In the app press +, and type the topic name below (or scan the QR code with your phone camera).\n"
+                 "3. Press 'Send test alert'. Keep the topic name secret: anyone who knows it can read your alerts."),
+        "telegram": ("1. In Telegram, open @BotFather, send /newbot and follow the steps. Copy the token it gives you.\n"
+                     "2. Open your new bot and press Start (or send it 'hi').\n"
+                     "3. Paste the token below, press 'Find my chat ID', then 'Send test alert'."),
+        "email": ("Alerts arrive as emails, with the camera photo attached. For Gmail use smtp.gmail.com, port 587, "
+                  "your Gmail address as the user name and an app password (Google Account, Security, App passwords). "
+                  "Your normal password will not work."),
+    }
+
+    def _build_phone_alerts_section(self, tab: tk.Misc) -> None:
+        settings = self.config.phone_alerts
+        box, _ = self._section(tab, "Phone alerts", "Get alerts on the phone you carry, wherever you are.")
+        self.phone_enabled_var = tk.BooleanVar(value=settings.enabled)
+        self.phone_service_var = tk.StringVar(value=settings.service)
+        self.phone_vars = {name: tk.StringVar(value=str(getattr(settings, name) or "")) for name in (
+            "ntfy_server", "ntfy_topic", "ntfy_token", "telegram_bot_token", "telegram_chat_id", "email_smtp_host",
+            "email_smtp_port", "email_username", "email_password", "email_from", "email_to")}
+        self.phone_photo_var = tk.BooleanVar(value=settings.include_photo)
+        self.phone_status_var = tk.StringVar(value="")
+
+        ttk.Checkbutton(box, text="Send an alert to my phone when TripWire sees something risky",
+                        variable=self.phone_enabled_var).pack(anchor="w")
+        self._auto_wrap(ttk.Label(box, text=("This laptop sends the alert itself over the internet, so it reaches you "
+                                             "anywhere. No Fleet Server is needed. Each person who uses TripWire sets up "
+                                             "their own phone here."), style="Hint.TLabel", justify="left"),
+                        box, margin=40).pack(anchor="w", fill="x", pady=(self.px(4), self.px(8)))
+        service_row = ttk.Frame(box)
+        service_row.pack(anchor="w", pady=(0, self.px(8)))
+        ttk.Label(service_row, text="Send with:", style="Strong.TLabel").pack(side="left", padx=(0, self.px(10)))
+        for value, label in (("ntfy", "ntfy app (free, easiest)"), ("telegram", "Telegram"), ("email", "Email")):
+            ttk.Radiobutton(service_row, text=label, value=value, variable=self.phone_service_var, style="Segment.Toolbutton",
+                            command=self._show_phone_service).pack(side="left")
+        self.phone_steps_var = tk.StringVar(value="")
+        self._auto_wrap(ttk.Label(box, textvariable=self.phone_steps_var, style="Sub.TLabel", justify="left"),
+                        box, margin=40).pack(anchor="w", fill="x", pady=(0, self.px(8)))
+        self.phone_forms_holder = ttk.Frame(box)
+        self.phone_forms_holder.pack(fill="x")
+        self.phone_forms: dict[str, ttk.Frame] = {}
+
+        def form(service: str) -> ttk.Frame:
+            frame = ttk.Frame(self.phone_forms_holder)
+            frame.columnconfigure(2, weight=1)  # spare width goes to the right, so buttons sit next to their box
+            self.phone_forms[service] = frame
+            return frame
+
+        def field(frame: ttk.Frame, row: int, label: str, key: str, width: int = 40, secret: bool = False,
+                  button: tuple[str, Callable[[], None]] | None = None) -> None:
+            ttk.Label(frame, text=label).grid(row=row, column=0, sticky="w", padx=(0, self.px(8)), pady=self.px(3))
+            cell = ttk.Frame(frame)
+            cell.grid(row=row, column=1, sticky="w", pady=self.px(3))
+            ttk.Entry(cell, textvariable=self.phone_vars[key], width=width, show="*" if secret else "").pack(side="left")
+            if button:
+                ttk.Button(cell, text=button[0], command=button[1]).pack(side="left", padx=(self.px(8), 0))
+
+        ntfy = form("ntfy")
+        field(ntfy, 0, "Topic name", "ntfy_topic", 34)
+        ttk.Button(ntfy, text="New topic name", command=self._new_ntfy_topic).grid(row=1, column=1, sticky="w",
+                                                                                     pady=(0, self.px(4)))
+        field(ntfy, 2, "Server", "ntfy_server", 34)
+        field(ntfy, 3, "Token (private server only)", "ntfy_token", 34, secret=True)
+        qr_row = ttk.Frame(ntfy)
+        qr_row.grid(row=4, column=0, columnspan=3, sticky="w", pady=(self.px(6), 0))
+        self.phone_qr_canvas = tk.Canvas(qr_row, width=1, height=1, bg="#ffffff", highlightthickness=0)
+        self.phone_qr_canvas.pack(side="left")
+        self.phone_qr_caption = ttk.Label(qr_row, text="", style="Hint.TLabel", justify="left", wraplength=self.px(300))
+        self.phone_qr_caption.pack(side="left", padx=(self.px(12), 0))
+        self.phone_vars["ntfy_topic"].trace_add("write", lambda *_: self._draw_ntfy_qr())
+        self.phone_vars["ntfy_server"].trace_add("write", lambda *_: self._draw_ntfy_qr())
+
+        tg = form("telegram")
+        field(tg, 0, "Bot token", "telegram_bot_token", 40, secret=True)
+        field(tg, 1, "Chat ID", "telegram_chat_id", 20, button=("Find my chat ID", self._find_telegram_chat))
+
+        mail = form("email")
+        field(mail, 0, "Mail server", "email_smtp_host", 30)
+        field(mail, 1, "Port", "email_smtp_port", 6)
+        field(mail, 2, "User name", "email_username", 30)
+        field(mail, 3, "Password", "email_password", 30, secret=True)
+        field(mail, 4, "Send alerts to", "email_to", 30)
+        field(mail, 5, "From address (optional)", "email_from", 30)
+
+        ttk.Checkbutton(box, text="Attach the camera photo when there is one", variable=self.phone_photo_var).pack(
+            anchor="w", pady=(self.px(8), 0))
+        actions = ttk.Frame(box)
+        actions.pack(anchor="w", fill="x", pady=(self.px(8), 0))
+        ttk.Button(actions, text="Save phone alerts", style="Accent.TButton", command=self._save_phone_alerts).pack(side="left")
+        ttk.Button(actions, text="Send test alert", command=self._send_phone_test).pack(side="left", padx=(self.px(8), 0))
+        self._auto_wrap(ttk.Label(box, textvariable=self.phone_status_var, style="Sub.TLabel", justify="left"),
+                        box, margin=40).pack(anchor="w", fill="x", pady=(self.px(6), 0))
+        self._show_phone_service()
+
+    def _show_phone_service(self) -> None:
+        service = self.phone_service_var.get()
+        for name, frame in self.phone_forms.items():
+            if name == service:
+                frame.pack(fill="x")
+            else:
+                frame.pack_forget()
+        self.phone_steps_var.set(self.PHONE_STEPS.get(service, ""))
+        if service == "ntfy":
+            self._draw_ntfy_qr()
+
+    def _new_ntfy_topic(self) -> None:
+        from ..core.phone_alerts import new_ntfy_topic
+
+        self.phone_vars["ntfy_topic"].set(new_ntfy_topic())
+
+    def _draw_ntfy_qr(self) -> None:
+        from ..core.qr import QRCode
+
+        canvas = self.phone_qr_canvas
+        canvas.delete("all")
+        topic = self.phone_vars["ntfy_topic"].get().strip()
+        server = self.phone_vars["ntfy_server"].get().strip().rstrip("/") or "https://ntfy.sh"
+        self.phone_qr_caption.configure(text="")
+        if not topic:
+            canvas.configure(width=1, height=1)
+            return
+        try:
+            code = QRCode(f"{server}/{topic}")
+        except ValueError:
+            canvas.configure(width=1, height=1)
+            return
+        self.phone_qr_caption.configure(text=("Scan this with your phone camera to open your topic, then press "
+                                              "Subscribe. Or type the topic name into the ntfy app."))
+        cell = max(2, self.px(3))
+        border = cell * 3
+        side = code.size * cell + 2 * border
+        canvas.configure(width=side, height=side)
+        for y, row in enumerate(code.modules):
+            for x, dark in enumerate(row):
+                if dark:
+                    canvas.create_rectangle(border + x * cell, border + y * cell, border + (x + 1) * cell,
+                                            border + (y + 1) * cell, fill="#000000", outline="")
+
+    def _phone_settings_from_form(self):
+        import dataclasses
+
+        values = {key: var.get().strip() for key, var in self.phone_vars.items()}
+        try:
+            port = int(values.pop("email_smtp_port") or 587)
+        except ValueError:
+            raise ConfigError("The mail server port must be a number, for example 587.") from None
+        settings = dataclasses.replace(self.config.phone_alerts, enabled=bool(self.phone_enabled_var.get()),
+                                       service=self.phone_service_var.get(), include_photo=bool(self.phone_photo_var.get()),
+                                       email_smtp_port=port, **{key: value or None for key, value in values.items()})
+        if not settings.ntfy_server:
+            settings = dataclasses.replace(settings, ntfy_server="https://ntfy.sh")
+        return settings
+
+    def _save_phone_alerts(self) -> bool:
+        from ..core.phone_alerts import describe_problem
+
+        previous = self.config.phone_alerts
+        try:
+            self.config.phone_alerts = self._phone_settings_from_form()
+            self._save_config()
+        except (ConfigError, ValueError, OSError) as exc:
+            self.config.phone_alerts = previous
+            self.phone_status_var.set(f"Not saved: {exc}")
+            return False
+        problem = describe_problem(self.config.phone_alerts)
+        running = self.agent_process is not None or self._agent_lock_held
+        if not self.config.phone_alerts.enabled:
+            message = "Saved. Phone alerts are off."
+        elif problem:
+            message = f"Saved, but not finished: {problem}"
+        else:
+            message = "Saved. Restart the agent so it starts sending alerts." if running else "Saved."
+        self.phone_status_var.set(message)
+        return True
+
+    def _send_phone_test(self) -> None:
+        from ..core.phone_alerts import PhoneAlertSender
+
+        try:
+            settings = self._phone_settings_from_form()
+        except ConfigError as exc:
+            self.phone_status_var.set(str(exc))
+            return
+        self.phone_status_var.set("Sending...")
+
+        def worker() -> None:
+            try:
+                ok, message = PhoneAlertSender(settings, self.state_dir).send_test()
+            except Exception as exc:
+                ok, message = False, str(exc)
+            self._ui_call(lambda: self.phone_status_var.set(message if ok else f"Problem: {message}"))
+
+        threading.Thread(target=worker, daemon=True).start()
+
+    def _find_telegram_chat(self) -> None:
+        from ..core.phone_alerts import telegram_chat_ids
+
+        token = self.phone_vars["telegram_bot_token"].get()
+        self.phone_status_var.set("Asking Telegram...")
+
+        def worker() -> None:
+            try:
+                chats, message = telegram_chat_ids(token)
+            except Exception as exc:
+                chats, message = [], str(exc)
+
+            def finish() -> None:
+                if chats:
+                    chat_id, name = chats[-1]
+                    self.phone_vars["telegram_chat_id"].set(chat_id)
+                    self.phone_status_var.set(f"Found your chat{f' with {name}' if name else ''}. Now press 'Send test alert'.")
+                else:
+                    self.phone_status_var.set(message)
+
+            self._ui_call(finish)
+
+        threading.Thread(target=worker, daemon=True).start()
+
+    def _ui_call(self, fn: Callable[[], None]) -> None:
+        try:
+            self.root.after(0, fn)
+        except (RuntimeError, tk.TclError):
+            pass
 
     def _save_alert_setting(self) -> None:
         self.config.alerts.desktop_notifications = bool(self.desktop_alerts_var.get())
@@ -3318,6 +3555,8 @@ class TripWireApp:
             self.config.server.upload_images = bool(self.server_upload_images_var.get())
             self.config.server.allow_remote_lock = bool(self.server_remote_lock_var.get())
             self.config.server.allow_insecure_http = bool(self.server_insecure_http_var.get())
+            self.config.server.allow_remote_alarm = bool(self.server_alarm_var.get())
+            self.config.server.share_location = bool(self.server_location_var.get())
             self._save_config()
             self._request_refresh()
             messagebox.showinfo(
@@ -3339,9 +3578,17 @@ class TripWireApp:
             messagebox.showinfo(
                 "No connect command found",
                 "Copy the command the Fleet Console shows after '+ Enroll Laptop' (it starts with "
-                "'tripwire server connect'), then press this button again.",
+                "'tripwire server'), then press this button again.",
                 parent=self.root,
             )
+            return
+        if parsed.get("pairing_code"):
+            self.server_insecure_http_var.set(parsed["allow_insecure_http"])
+            for var, key in ((self.server_remote_lock_var, "allow_remote_lock"), (self.server_alarm_var, "allow_remote_alarm"),
+                             (self.server_location_var, "share_location")):
+                if parsed.get(key):
+                    var.set(True)
+            self._pair_with_code(parsed["url"], parsed["pairing_code"])
             return
         self.server_enabled_var.set(True)
         self.server_url_var.set(parsed["url"])
@@ -3351,20 +3598,154 @@ class TripWireApp:
         self.server_insecure_http_var.set(parsed["allow_insecure_http"])
         self.server_test_var.set("Filled in from the pasted command. Press Test connection, then Save.")
 
-    def _test_server_connection(self) -> None:
+    def _current_server_settings(self):
         from ..config import ServerSettings
-        from ..core.sync import FleetSyncClient
 
-        settings = ServerSettings(
+        return ServerSettings(
             enabled=True,
             url=self.server_url_var.get().strip().rstrip("/") or None,
             device_id=self.server_device_id_var.get().strip() or None,
             device_token=self.server_token_var.get().strip() or None,
+            upload_images=bool(self.server_upload_images_var.get()),
             allow_remote_lock=bool(self.server_remote_lock_var.get()),
             allow_insecure_http=bool(self.server_insecure_http_var.get()),
+            allow_remote_alarm=bool(self.server_alarm_var.get()),
+            share_location=bool(self.server_location_var.get()),
             verify_tls=self.config.server.verify_tls,
             ca_file=self.config.server.ca_file,
+            sync_interval_seconds=self.config.server.sync_interval_seconds,
         )
+
+    def _pair_with_code(self, url: str, code: str, on_done: Callable[[bool, str], None] | None = None) -> None:
+        """Swap a pairing code for this laptop's ID and token, then save them straight away."""
+        from ..core.sync import FleetSyncClient
+
+        url = url.strip().rstrip("/")
+        if url and not url.startswith(("http://", "https://")):
+            url = "http://" + url
+        self.server_url_var.set(url)
+        settings = self._current_server_settings()
+        self.server_test_var.set("Pairing...")
+
+        def worker() -> None:
+            try:
+                client = FleetSyncClient(settings, state_dir=self.state_dir)
+                ok, message = client.pair(code)
+                if ok:
+                    tested, test_message = client.test_connection()
+                    message = f"{message} {test_message}" if tested else f"{message} But: {test_message}"
+            except Exception as exc:  # keep the UI responsive whatever happens
+                ok, message = False, str(exc)
+
+            def finish() -> None:
+                if ok:
+                    self.server_enabled_var.set(True)
+                    self.server_device_id_var.set(settings.device_id or "")
+                    self.server_token_var.set(settings.device_token or "")
+                    try:
+                        self.config.server = settings
+                        self._save_config()
+                        message_shown = message + " Saved. Restart the background agent if it is already running."
+                    except Exception as exc:
+                        message_shown = f"{message} But the settings could not be saved: {exc}"
+                else:
+                    message_shown = message
+                self.server_test_var.set(("OK: " if ok else "Problem: ") + message_shown)
+                if on_done:
+                    on_done(ok, message_shown)
+
+            try:
+                self.root.after(0, finish)
+            except (RuntimeError, tk.TclError):
+                pass
+
+        threading.Thread(target=worker, name="tripwire-pair", daemon=True).start()
+
+    def _open_pair_dialog(self) -> None:
+        dialog = tk.Toplevel(self.root)
+        dialog.title("Pair with the Fleet Server")
+        dialog.transient(self.root)
+        dialog.configure(bg=self.p.surface)
+        body = ttk.Frame(dialog, padding=self.px(16))
+        body.pack(fill="both", expand=True)
+        ttk.Label(body, text="In the Fleet Console press '+ Enroll Laptop' (or 'Pair again'). Type what it shows:",
+                  wraplength=self.px(420), justify="left").grid(row=0, column=0, columnspan=2, sticky="w", pady=(0, self.px(10)))
+        url_var = tk.StringVar(value=self.server_url_var.get())
+        code_var = tk.StringVar()
+        status_var = tk.StringVar()
+        ttk.Label(body, text="Server address").grid(row=1, column=0, sticky="w", padx=(0, self.px(8)), pady=self.px(3))
+        url_entry = ttk.Entry(body, textvariable=url_var, width=36)
+        url_entry.grid(row=1, column=1, sticky="ew", pady=self.px(3))
+        ttk.Label(body, text="Pairing code").grid(row=2, column=0, sticky="w", padx=(0, self.px(8)), pady=self.px(3))
+        code_entry = ttk.Entry(body, textvariable=code_var, width=16, font=M(14))
+        code_entry.grid(row=2, column=1, sticky="w", pady=self.px(3))
+        ttk.Label(body, textvariable=status_var, style="Hint.TLabel", wraplength=self.px(420), justify="left").grid(
+            row=3, column=0, columnspan=2, sticky="w", pady=(self.px(6), 0))
+        buttons = ttk.Frame(body)
+        buttons.grid(row=4, column=0, columnspan=2, sticky="e", pady=(self.px(10), 0))
+
+        def done(ok: bool, message: str) -> None:
+            if ok:
+                dialog.destroy()
+                messagebox.showinfo("Paired", message, parent=self.root)
+            else:
+                status_var.set(message)
+                pair_button.state(["!disabled"])
+
+        def go() -> None:
+            if not url_var.get().strip() or len("".join(ch for ch in code_var.get() if ch.isalnum())) != 8:
+                status_var.set("Type the server address and the 8-character code.")
+                return
+            status_var.set("Pairing...")
+            pair_button.state(["disabled"])
+            if url_var.get().strip().lower().startswith("http://"):
+                # Typing an http:// address is the consent, as with the QR code. Public addresses stay refused.
+                self.server_insecure_http_var.set(True)
+            self._pair_with_code(url_var.get(), code_var.get(), on_done=done)
+
+        ttk.Button(buttons, text="Cancel", command=dialog.destroy).pack(side="right")
+        pair_button = ttk.Button(buttons, text="Pair", style="Accent.TButton", command=go)
+        pair_button.pack(side="right", padx=(0, self.px(8)))
+        body.columnconfigure(1, weight=1)
+        dialog.bind("<Return>", lambda _e: go())
+        (code_entry if url_var.get() else url_entry).focus_set()
+        self._pair_dialog = dialog
+
+    def _scan_pair_qr(self) -> None:
+        from ..core.qr import scan_qr_with_webcam, webcam_scanner_available
+
+        if not webcam_scanner_available():
+            messagebox.showinfo("Scanner not installed",
+                                "Scanning needs the camera add-on (OpenCV). Press 'Pair with code...' and type the code instead.",
+                                parent=self.root)
+            return
+        self.server_test_var.set("Hold the QR code from the Fleet Console up to the webcam (30 seconds)...")
+        index = self.config.camera.device_index
+
+        def worker() -> None:
+            text, message = scan_qr_with_webcam(index)
+
+            def finish() -> None:
+                parsed = parse_connect_command(text or "")
+                if parsed and parsed.get("pairing_code"):
+                    self.server_insecure_http_var.set(parsed["allow_insecure_http"])
+                    self._pair_with_code(parsed["url"], parsed["pairing_code"])
+                elif text:
+                    self.server_test_var.set("Problem: that QR code is not a TripWire pairing code.")
+                else:
+                    self.server_test_var.set("Problem: " + message)
+
+            try:
+                self.root.after(0, finish)
+            except (RuntimeError, tk.TclError):
+                pass
+
+        threading.Thread(target=worker, name="tripwire-qr-scan", daemon=True).start()
+
+    def _test_server_connection(self) -> None:
+        from ..core.sync import FleetSyncClient
+
+        settings = self._current_server_settings()
         self.server_test_var.set("Testing the connection...")
 
         def worker() -> None:

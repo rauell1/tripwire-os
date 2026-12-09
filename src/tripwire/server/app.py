@@ -18,8 +18,20 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Any
 
+from ..core import totp
+from ..core.qr import qr_svg
 from .dashboard import DASHBOARD_HTML, DASHBOARD_JS
-from .db import FleetDatabase
+from .db import FleetDatabase, hash_token
+
+# Commands an admin can send to a laptop, and whether the admin password is
+# asked again first.
+REMOTE_COMMANDS = {
+    "LOCK_WORKSTATION": True,
+    "SOUND_ALARM": True,
+    "SHOW_MESSAGE": True,
+    "LOCATE": False,
+}
+MAX_MESSAGE_CHARS = 300
 
 SESSION_COOKIE = "tripwire_session"
 MAX_BODY_BYTES = 12 * 1024 * 1024  # 12 MB (allows batched events + JPEG images)
@@ -213,6 +225,37 @@ class _FleetRequestHandler(BaseHTTPRequestHandler):
             return None
         return device
 
+    def _origin(self) -> str:
+        scheme = "https" if self.server.secure_cookies else "http"
+        host = (self.headers.get("Host") or "").strip() or f"127.0.0.1:{self.server.server_address[1]}"
+        return f"{scheme}://{host}"
+
+    def _pairing_payload(self, device_id: str) -> dict[str, Any]:
+        """A pairing code plus the link and QR code that carry it."""
+        pairing = self.server.db.create_pairing_code(device_id)
+        origin = self._origin()
+        link = "tripwire://pair?" + urllib.parse.urlencode({"url": origin, "code": pairing["pairing_code"]})
+        pairing.update({"server_url": origin, "pair_link": link, "pair_qr_svg": qr_svg(link)})
+        return pairing
+
+    def _check_second_step(self, user: dict[str, Any], body: dict[str, Any]) -> str | None:
+        """None when the code (or a recovery code) is right; otherwise the reason."""
+        state = self.server.db.totp_state(user["id"])
+        secret = state.get("secret")
+        if not secret:
+            return None
+        code = str(body.get("code", "")).strip()
+        recovery = str(body.get("recovery_code", "")).strip()
+        if recovery:
+            return None if self.server.db.use_recovery_code(user["id"], recovery) else "That recovery code is not valid."
+        if not code:
+            return "needs_code"
+        step = totp.verify(secret, code, last_step=state.get("last_step", 0))
+        if step is None:
+            return "Wrong or expired code. Use the newest 6-digit code from your authenticator app."
+        self.server.db.set_totp_last_step(user["id"], step)
+        return None
+
     def _session_cookie_header(self, token: str, *, clear: bool = False) -> str:
         secure = "; Secure" if self.server.secure_cookies else ""
         if clear:
@@ -240,6 +283,8 @@ class _FleetRequestHandler(BaseHTTPRequestHandler):
 
         if path == "/api/auth/me":
             user = self.server.db.get_session_user(self._cookie_token())
+            if user:
+                user = {**user, "two_step": bool(self.server.db.totp_state(user["id"]).get("secret"))}
             self._send_json(
                 HTTPStatus.OK,
                 {
@@ -253,7 +298,21 @@ class _FleetRequestHandler(BaseHTTPRequestHandler):
         if path == "/api/devices":
             if not self._require_admin():
                 return
-            self._send_json(HTTPStatus.OK, {"devices": self.server.db.list_devices()})
+            devices = self.server.db.list_devices()
+            latest = self.server.db.latest_locations()
+            for device in devices:
+                device["location"] = latest.get(device["device_id"])
+            self._send_json(HTTPStatus.OK, {"devices": devices})
+            return
+
+        if path.startswith("/api/devices/") and path.endswith("/locations"):
+            if not self._require_admin():
+                return
+            device_id = urllib.parse.unquote(path[len("/api/devices/"):-len("/locations")])
+            if not self.server.db.get_device(device_id):
+                self._send_json(HTTPStatus.NOT_FOUND, {"error": "Device not found."})
+                return
+            self._send_json(HTTPStatus.OK, {"locations": self.server.db.list_locations(device_id)})
             return
 
         if path == "/api/events":
@@ -349,6 +408,15 @@ class _FleetRequestHandler(BaseHTTPRequestHandler):
                 self.server.throttle.failure(self._client(), username.casefold())
                 self._send_json(HTTPStatus.UNAUTHORIZED, {"error": "Invalid username or password."})
                 return
+            problem = self._check_second_step(user, body)
+            if problem == "needs_code":
+                self._send_json(HTTPStatus.UNAUTHORIZED, {
+                    "needs_code": True, "error": "Enter the 6-digit code from your authenticator app."})
+                return
+            if problem:
+                self.server.throttle.failure(self._client(), username.casefold())
+                self._send_json(HTTPStatus.UNAUTHORIZED, {"needs_code": True, "error": problem})
+                return
             self.server.throttle.success(self._client(), username.casefold())
             token = self.server.db.create_session(user["id"])
             self._send_json(HTTPStatus.OK, {"user": user}, set_cookie=self._session_cookie_header(token))
@@ -359,7 +427,58 @@ class _FleetRequestHandler(BaseHTTPRequestHandler):
             self._send_json(HTTPStatus.OK, {"ok": True}, set_cookie=self._session_cookie_header("", clear=True))
             return
 
-        # ---- Admin Device Management & Remote Lock ----
+        # ---- Two-step sign-in ----
+        if path in {"/api/auth/2fa/start", "/api/auth/2fa/enable", "/api/auth/2fa/disable"}:
+            user = self._require_admin()
+            if not user:
+                return
+            account = "2fa:" + user["username"].casefold()
+            if self._throttled(account):
+                return
+            if path == "/api/auth/2fa/start":
+                if not self.server.db.verify_user_password(user["id"], str(body.get("password", ""))):
+                    self.server.throttle.failure(self._client(), account)
+                    self._send_json(HTTPStatus.FORBIDDEN, {"error": "Incorrect password."})
+                    return
+                secret = totp.new_secret()
+                self.server.db.set_totp_pending(user["id"], secret)
+                uri = totp.provisioning_uri(secret, user["username"])
+                self._send_json(HTTPStatus.OK, {"secret": totp.group_secret(secret), "otpauth_uri": uri,
+                                                "qr_svg": qr_svg(uri)})
+                return
+            if path == "/api/auth/2fa/enable":
+                pending = self.server.db.totp_state(user["id"]).get("pending")
+                if not pending:
+                    self._send_json(HTTPStatus.BAD_REQUEST, {"error": "Start the setup again."})
+                    return
+                step = totp.verify(pending, str(body.get("code", "")))
+                if step is None:
+                    self.server.throttle.failure(self._client(), account)
+                    self._send_json(HTTPStatus.FORBIDDEN, {
+                        "error": "That code did not match. Check the phone's clock is right and try the newest code."})
+                    return
+                codes = totp.new_recovery_codes()
+                self.server.db.enable_totp(user["id"], pending, step,
+                                           [hash_token(code.replace("-", "")) for code in codes])
+                self.server.db.delete_sessions_for(user["id"], keep_token=self._cookie_token())
+                self._send_json(HTTPStatus.OK, {"ok": True, "recovery_codes": codes})
+                return
+            # disable
+            if not self.server.db.verify_user_password(user["id"], str(body.get("password", ""))):
+                self.server.throttle.failure(self._client(), account)
+                self._send_json(HTTPStatus.FORBIDDEN, {"error": "Incorrect password."})
+                return
+            problem = self._check_second_step(user, body)
+            if problem:
+                self.server.throttle.failure(self._client(), account)
+                self._send_json(HTTPStatus.FORBIDDEN, {"error": "Enter a current 6-digit code or a recovery code."
+                                                       if problem == "needs_code" else problem})
+                return
+            self.server.db.disable_totp(user["id"])
+            self._send_json(HTTPStatus.OK, {"ok": True})
+            return
+
+        # ---- Admin Device Management & Remote Commands ----
         if path == "/api/devices/enroll":
             if not self._require_admin():
                 return
@@ -368,7 +487,57 @@ class _FleetRequestHandler(BaseHTTPRequestHandler):
             except ValueError as exc:
                 self._send_json(HTTPStatus.BAD_REQUEST, {"error": str(exc)})
                 return
+            enrolled.update(self._pairing_payload(enrolled["device_id"]))
             self._send_json(HTTPStatus.CREATED, enrolled)
+            return
+
+        if path.startswith("/api/devices/") and path.endswith("/pair"):
+            if not self._require_admin():
+                return
+            device_id = urllib.parse.unquote(path[len("/api/devices/"):-len("/pair")])
+            if not self.server.db.get_device(device_id):
+                self._send_json(HTTPStatus.NOT_FOUND, {"error": "Device not found."})
+                return
+            self._send_json(HTTPStatus.CREATED, {"device_id": device_id, **self._pairing_payload(device_id)})
+            return
+
+        if path.startswith("/api/devices/") and path.endswith("/command"):
+            user = self._require_admin()
+            if not user:
+                return
+            device_id = urllib.parse.unquote(path[len("/api/devices/"):-len("/command")])
+            device = self.server.db.get_device(device_id)
+            if not device:
+                self._send_json(HTTPStatus.NOT_FOUND, {"error": "Device not found."})
+                return
+            command_type = str(body.get("type", "")).upper()
+            if command_type not in REMOTE_COMMANDS:
+                self._send_json(HTTPStatus.BAD_REQUEST, {"error": "Unknown command."})
+                return
+            if REMOTE_COMMANDS[command_type]:
+                if self._throttled("lock:" + user["username"]):
+                    return
+                if not self.server.db.verify_user_password(user["id"], str(body.get("password", ""))):
+                    self.server.throttle.failure(self._client(), ("lock:" + user["username"]).casefold())
+                    self._send_json(HTTPStatus.FORBIDDEN, {"error": "Incorrect password. Nothing was sent."})
+                    return
+            payload: dict[str, Any] = {}
+            if command_type == "SHOW_MESSAGE":
+                message = " ".join(str(body.get("message", "")).split())[:MAX_MESSAGE_CHARS]
+                if not message:
+                    self._send_json(HTTPStatus.BAD_REQUEST, {"error": "Type the message to show."})
+                    return
+                payload["message"] = message
+                payload["sound"] = bool(body.get("sound", False))
+            if command_type in {"SOUND_ALARM", "SHOW_MESSAGE"}:
+                try:
+                    seconds = int(body.get("seconds", 60))
+                except (TypeError, ValueError):
+                    seconds = 60
+                payload["seconds"] = max(5, min(seconds, 300))
+            cmd = self.server.db.queue_command(device_id, command_type, issued_by=user["username"],
+                                               reason=str(body.get("reason", "")), payload=payload)
+            self._send_json(HTTPStatus.CREATED, {"command": cmd})
             return
 
         if path.startswith("/api/devices/") and path.endswith("/lock"):
@@ -397,6 +566,19 @@ class _FleetRequestHandler(BaseHTTPRequestHandler):
             return
 
         # ---- Agent Sync API ----
+        if path == "/api/agent/pair":
+            if self._throttled("pair"):
+                return
+            paired = self.server.db.redeem_pairing_code(str(body.get("code", "")))
+            if not paired:
+                self.server.throttle.failure(self._client(), "pair")
+                self._send_json(HTTPStatus.FORBIDDEN, {
+                    "error": "That pairing code is wrong, already used, or older than 15 minutes. "
+                             "Make a new one in the Fleet Console."})
+                return
+            self._send_json(HTTPStatus.OK, paired)
+            return
+
         if path == "/api/agent/heartbeat":
             device = self._require_device()
             if not device:
@@ -408,9 +590,13 @@ class _FleetRequestHandler(BaseHTTPRequestHandler):
                 username=body.get("username"),
                 agent_version=body.get("agent_version"),
                 allow_remote_lock=bool(body.get("allow_remote_lock", False)),
+                allow_remote_alarm=bool(body.get("allow_remote_alarm", False)),
+                allow_location=bool(body.get("allow_location", False)),
                 last_ip=self.client_address[0] if self.client_address else None,
                 status=body.get("status") if isinstance(body.get("status"), dict) else {},
             )
+            if isinstance(body.get("location"), dict):
+                self.server.db.record_location(device["device_id"], body["location"], seen_from_ip=self._client())
             pending = self.server.db.pending_commands(device["device_id"])
             self._send_json(HTTPStatus.OK, {"ok": True, "commands": pending})
             return

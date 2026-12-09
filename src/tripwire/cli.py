@@ -108,7 +108,55 @@ def build_parser() -> argparse.ArgumentParser:
     srv_connect.add_argument("--ca-file", default=None,
                              help="Certificate file (PEM) to trust for a self-signed https:// server, so checks stay on.")
 
+    srv_connect.add_argument("--allow-remote-alarm", action="store_true",
+                             help="Allow the Fleet Console to sound an alarm or show a message on this laptop.")
+    srv_connect.add_argument("--share-location", action="store_true",
+                             help="Send this laptop's position and Wi-Fi name to the Fleet Server (Find my laptop).")
+
+    srv_pair = server_sub.add_parser("pair", help="Connect this laptop with the short pairing code from the Fleet Console.")
+    srv_pair.add_argument("--url", required=True, help="Fleet Server address shown with the pairing code.")
+    srv_pair.add_argument("--code", required=True, help="Pairing code, for example K7QD-92PF.")
+    srv_pair.add_argument("--allow-remote-lock", action="store_true", help="Allow the Fleet Console to lock this laptop.")
+    srv_pair.add_argument("--allow-remote-alarm", action="store_true", help="Allow an alarm or message on this laptop.")
+    srv_pair.add_argument("--share-location", action="store_true", help="Turn on Find my laptop.")
+    srv_pair.add_argument("--allow-insecure-http", action="store_true",
+                          help="Allow plain http:// to a server on your own network.")
+    srv_pair.add_argument("--ca-file", default=None, help="Certificate file (PEM) to trust for a self-signed https:// server.")
+
+    srv_reset = server_sub.add_parser("reset-2fa", help="Turn off two-step sign-in for an admin (run on the server computer).")
+    srv_reset.add_argument("--username", required=True, help="The admin account name.")
+    srv_reset.add_argument("--data-dir", default=None, help="The server's data directory, if not the default.")
+
     server_sub.add_parser("disconnect", help="Disable Fleet Server sync and clear stored device token.")
+
+    phone = subparsers.add_parser("phone-alerts", help="Send alerts from this laptop to your phone (ntfy, Telegram or email).")
+    _add_config_argument(phone)
+    phone_sub = phone.add_subparsers(dest="phone_command", required=True)
+    phone_sub.add_parser("status", help="Show whether phone alerts are set up.")
+    phone_sub.add_parser("test", help="Send a test alert now.")
+    phone_ntfy = phone_sub.add_parser("setup-ntfy", help="Turn on alerts through the free ntfy app.")
+    phone_ntfy.add_argument("--topic", default=None, help="Topic name; a new secret one is made when left out.")
+    phone_ntfy.add_argument("--server", default=None, help="ntfy server (default https://ntfy.sh).")
+    phone_ntfy.add_argument("--token", default=None, help="Access token, only for a private ntfy server.")
+    phone_tg = phone_sub.add_parser("setup-telegram", help="Turn on alerts through a Telegram bot.")
+    phone_tg.add_argument("--bot-token", required=True, help="The token @BotFather gave you.")
+    phone_tg.add_argument("--chat-id", default=None, help="Your chat ID; found automatically after you message the bot.")
+    phone_mail = phone_sub.add_parser("setup-email", help="Turn on alerts by email.")
+    phone_mail.add_argument("--smtp-host", required=True, help="Mail server, for example smtp.gmail.com.")
+    phone_mail.add_argument("--smtp-port", type=int, default=587)
+    phone_mail.add_argument("--username", default="", help="Mail account user name.")
+    phone_mail.add_argument("--password-env", default=None,
+                            help="Name of an environment variable that holds the password (keeps it out of your shell history).")
+    phone_mail.add_argument("--from", dest="from_address", default="", help="From address (default: the user name).")
+    phone_mail.add_argument("--to", required=True, help="Where to send alerts.")
+    for sub in (phone_ntfy, phone_tg, phone_mail):
+        sub.add_argument("--no-photo", action="store_true", help="Do not attach the camera photo.")
+    phone_sub.add_parser("off", help="Turn phone alerts off.")
+
+    remote_alert = subparsers.add_parser("remote-alert", help=argparse.SUPPRESS)
+    remote_alert.add_argument("--message", default="")
+    remote_alert.add_argument("--sound", action="store_true")
+    remote_alert.add_argument("--seconds", type=int, default=60)
 
     test_event = subparsers.add_parser("test-event", help="Create a synthetic event (dry-run unless explicitly requested).")
     _add_config_argument(test_event)
@@ -252,8 +300,17 @@ def _run_agent(args: argparse.Namespace, config: AppConfig) -> int:
         sync_client = None
         if config.server.enabled and not args.dry_run:
             sync_client = FleetSyncClient(config.server, state_dir=state_dir, logger=logger)
+        phone_alerts = None
+        if config.phone_alerts.enabled and not args.dry_run:
+            from .core.phone_alerts import PhoneAlertSender, describe_problem
+
+            phone_alerts = PhoneAlertSender(config.phone_alerts, state_dir, logger=logger)
+            if not phone_alerts.is_configured:
+                logger.warning("Phone alerts are on but not finished: %s", describe_problem(config.phone_alerts))
+                phone_alerts = None
         engine = TripWireEngine(
-            config, monitors, storage, dry_run=args.dry_run, logger=logger, notifier=notifier, sync_client=sync_client
+            config, monitors, storage, dry_run=args.dry_run, logger=logger, notifier=notifier,
+            sync_client=sync_client, phone_alerts=phone_alerts,
         )
         if args.once:
             try:
@@ -507,7 +564,45 @@ def _run_server(args: argparse.Namespace, config_path: Path) -> int:
             print(str(exc), file=sys.stderr)
             return 2
         return 0
+    if args.server_command == "reset-2fa":
+        from .server import FleetDatabase
+
+        data_dir = Path(args.data_dir).expanduser() if args.data_dir else (default_state_dir() / "fleet-server")
+        if not (data_dir / "fleet.db").is_file():
+            print(f"No Fleet Server data found in {data_dir}. Pass --data-dir.", file=sys.stderr)
+            return 2
+        db = FleetDatabase(data_dir)
+        try:
+            user = db.user_by_name(args.username)
+            if not user:
+                print(f"No admin called '{args.username}'.", file=sys.stderr)
+                return 2
+            db.disable_totp(user["id"])
+            db.delete_sessions_for(user["id"])
+        finally:
+            db.close()
+        print(f"Two-step sign-in is off for '{args.username}'. Sign in with the password, then turn it on again.")
+        return 0
     config = load_config(config_path)
+    if args.server_command == "pair":
+        from .core.sync import FleetSyncClient
+
+        config.server.url = args.url.strip().rstrip("/")
+        config.server.allow_insecure_http = bool(args.allow_insecure_http)
+        config.server.ca_file = str(Path(args.ca_file).expanduser().resolve()) if args.ca_file else None
+        config.server.allow_remote_lock = bool(args.allow_remote_lock)
+        config.server.allow_remote_alarm = bool(args.allow_remote_alarm)
+        config.server.share_location = bool(args.share_location)
+        client = FleetSyncClient(config.server, state_dir=default_state_dir())
+        ok, message = client.pair(args.code)
+        if not ok:
+            print(message, file=sys.stderr)
+            return 3
+        saved = save_config(config, config_path)
+        print(f"{message} Settings saved in {saved}.")
+        ok, message = client.test_connection()
+        print(message, file=sys.stdout if ok else sys.stderr)
+        return 0 if ok else 3
     if args.server_command == "connect":
         config.server.enabled = True
         config.server.url = args.url.strip().rstrip("/")
@@ -518,6 +613,8 @@ def _run_server(args: argparse.Namespace, config_path: Path) -> int:
         config.server.verify_tls = not bool(args.insecure_tls)
         config.server.allow_insecure_http = bool(args.allow_insecure_http)
         config.server.ca_file = str(Path(args.ca_file).expanduser().resolve()) if args.ca_file else None
+        config.server.allow_remote_alarm = bool(args.allow_remote_alarm)
+        config.server.share_location = bool(args.share_location)
         saved = save_config(config, config_path)
         print(f"Saved Fleet Server {config.server.url} as {config.server.device_id} (in {saved}).")
         print(f"Remote lock: {'ENABLED' if config.server.allow_remote_lock else 'disabled'}")
@@ -603,8 +700,80 @@ def _run_update(args: argparse.Namespace) -> int:
         return 2
 
 
+def _run_phone_alerts(args: argparse.Namespace, config: AppConfig, config_path: Path) -> int:
+    import dataclasses
+    import getpass
+    import os as _os
+
+    from .core.phone_alerts import PhoneAlertSender, describe_problem, new_ntfy_topic, telegram_chat_ids
+
+    settings = config.phone_alerts
+    command = args.phone_command
+    if command == "status":
+        problem = describe_problem(settings)
+        state = "on" if settings.enabled and not problem else ("on, but not finished" if settings.enabled else "off")
+        print(f"Phone alerts: {state}")
+        print(f"Service: {settings.service}")
+        if settings.service == "ntfy":
+            print(f"ntfy: {settings.ntfy_server}/{settings.ntfy_topic or '(no topic yet)'}")
+        elif settings.service == "telegram":
+            print(f"Telegram chat ID: {settings.telegram_chat_id or '(not found yet)'}")
+        else:
+            print(f"Email to: {settings.email_to or '(not set)'} via {settings.email_smtp_host or '(no server)'}")
+        if problem:
+            print(f"Next step: {problem}")
+        return 0
+    if command == "test":
+        ok, message = PhoneAlertSender(settings, config_path.parent).send_test()
+        print(message, file=sys.stdout if ok else sys.stderr)
+        return 0 if ok else 1
+    if command == "off":
+        config.phone_alerts = dataclasses.replace(settings, enabled=False)
+        save_config(config, config_path)
+        print("Phone alerts are off.")
+        return 0
+    if command == "setup-ntfy":
+        topic = args.topic or settings.ntfy_topic or new_ntfy_topic()
+        updated = dataclasses.replace(settings, enabled=True, service="ntfy", ntfy_topic=topic,
+                                      ntfy_server=args.server or settings.ntfy_server,
+                                      ntfy_token=args.token if args.token is not None else settings.ntfy_token)
+    elif command == "setup-telegram":
+        chat_id = args.chat_id
+        if not chat_id:
+            chats, message = telegram_chat_ids(args.bot_token)
+            if not chats:
+                print(message, file=sys.stderr)
+                return 1
+            chat_id = chats[-1][0]
+            print(f"Found your chat: {chats[-1][1] or chat_id}")
+        updated = dataclasses.replace(settings, enabled=True, service="telegram",
+                                      telegram_bot_token=args.bot_token, telegram_chat_id=str(chat_id))
+    else:
+        password = _os.environ.get(args.password_env, "") if args.password_env else ""
+        if args.username and not password and sys.stdin.isatty():
+            password = getpass.getpass("Mail password (for Gmail, an app password): ")
+        updated = dataclasses.replace(settings, enabled=True, service="email", email_smtp_host=args.smtp_host,
+                                      email_smtp_port=args.smtp_port, email_username=args.username,
+                                      email_password=password or settings.email_password,
+                                      email_from=args.from_address, email_to=args.to)
+    if args.no_photo:
+        updated = dataclasses.replace(updated, include_photo=False)
+    config.phone_alerts = updated
+    config.validate()
+    save_config(config, config_path)
+    print("Phone alerts are on. Sending a test alert...")
+    if updated.service == "ntfy":
+        print(f"In the ntfy app, subscribe to the topic: {updated.ntfy_topic}")
+        if updated.ntfy_server.rstrip("/") != "https://ntfy.sh":
+            print(f"(Use the server {updated.ntfy_server} when you subscribe.)")
+    ok, message = PhoneAlertSender(updated, config_path.parent).send_test()
+    print(message, file=sys.stdout if ok else sys.stderr)
+    print("Restart the TripWire agent (or the app) so it starts sending alerts.")
+    return 0 if ok else 1
+
+
 _KNOWN_COMMANDS = {"init", "agent", "status", "protection-check", "vault", "autostart", "server", "test-event", "gui", "update",
-                   "changes", "restore", "uninstall"}
+                   "changes", "restore", "uninstall", "remote-alert", "phone-alerts"}
 
 
 def _normalize_frozen_argv(argv: list[str]) -> list[str]:
@@ -656,6 +825,10 @@ def main(argv: list[str] | None = None) -> int:
 
         if args.command == "update":
             return _run_update(args)
+        if args.command == "remote-alert":
+            from .core.remote_alert import run_remote_alert
+
+            return run_remote_alert(args.message, sound=args.sound, seconds=args.seconds)
         if args.command == "server":
             config_path = Path(args.config).expanduser() if getattr(args, "config", None) else default_config_path()
             return _run_server(args, config_path)
@@ -665,6 +838,8 @@ def main(argv: list[str] | None = None) -> int:
             config_path = Path(args.config).expanduser() if getattr(args, "config", None) else default_config_path()
             return _run_autostart(args, config_path)
         config, config_path = _load_for_args(args)
+        if args.command == "phone-alerts":
+            return _run_phone_alerts(args, config, config_path)
         if args.command == "agent":
             return _run_agent(args, config)
         if args.command == "status":
