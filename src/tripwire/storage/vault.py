@@ -3,11 +3,14 @@
 from __future__ import annotations
 
 import csv
+import hashlib
 import io
 import json
 import ntpath
 import os
+import shutil
 import threading
+import time
 import uuid
 from contextlib import contextmanager
 from collections import deque
@@ -193,9 +196,213 @@ class VaultStorage:
         self.state_dir = Path(state_dir or default_state_dir()).expanduser()
         self.pending_path = self.state_dir / "pending" / "events.jsonl"
         self._status_provider = status_provider
+        self._custom_provider = status_provider is not inspect_volume
         self._lock = threading.RLock()
         self._lock_depth = 0
         self._aggregates_checked = False
+
+    @property
+    def is_local_mode(self) -> bool:
+        """True when storing evidence directly in the per-user local vault."""
+        return self.settings.mode == "local" and not self._custom_provider
+
+    def _local_vault_root(self) -> Path:
+        if self.settings.local_path:
+            return Path(self.settings.local_path).expanduser()
+        return self.state_dir / self.settings.vault_name
+
+    def _local_status(self) -> VolumeStatus:
+        root = self._local_vault_root()
+        probe = root
+        while not probe.exists() and probe.parent != probe:
+            probe = probe.parent
+        try:
+            free_bytes = shutil.disk_usage(probe).free
+        except OSError as exc:
+            return VolumeStatus(False, str(root.parent), str(root), label="Local Vault", uuid="local",
+                                reason=f"Could not inspect local disk space: {exc}")
+        required = self.settings.minimum_free_mb * 1024 * 1024
+        if free_bytes < required:
+            return VolumeStatus(
+                False, str(root.parent), str(root), label="Local Vault", uuid="local", free_bytes=free_bytes,
+                reason=f"Local disk has {free_bytes / (1024 * 1024):.1f} MB free, below minimum {self.settings.minimum_free_mb} MB.",
+            )
+        return VolumeStatus(
+            True, str(root.parent), str(root), label="Local Vault", uuid="local", free_bytes=free_bytes,
+            reason="Local vault is ready.",
+        )
+
+    def _prepare_local_vault(self, root: Path) -> None:
+        self._make_private_dir(root)
+        self._make_private_dir(root / "captures")
+        self._make_private_dir(root / "logs")
+        self._make_private_dir(root / "logs" / "events")
+
+    @staticmethod
+    def _compute_record_hash(record: dict, prev_hash: str) -> str:
+        payload = {key: value for key, value in record.items() if key not in {"prev_hash", "record_hash"}}
+        canonical = json.dumps(payload, sort_keys=True, ensure_ascii=False, separators=(",", ":"), default=str)
+        return hashlib.sha256(f"{prev_hash}:{canonical}".encode("utf-8")).hexdigest()
+
+    def _last_chain_hash(self, jsonl_path: Path) -> str:
+        if not jsonl_path.exists():
+            return "GENESIS"
+        try:
+            tail = self._tail_lines(jsonl_path, 5)
+        except OSError:
+            return "GENESIS"
+        for line in reversed(tail):
+            if not line.strip():
+                continue
+            try:
+                data = json.loads(line)
+            except json.JSONDecodeError:
+                continue
+            if isinstance(data, dict) and isinstance(data.get("record_hash"), str):
+                return data["record_hash"]
+        return "GENESIS"
+
+    def _chain_record(self, record: dict, jsonl_path: Path) -> dict:
+        if not self.settings.hash_chain:
+            return record
+        chained = dict(record)
+        prev_hash = self._last_chain_hash(jsonl_path)
+        chained["prev_hash"] = prev_hash
+        chained["record_hash"] = self._compute_record_hash(chained, prev_hash)
+        return chained
+
+    def verify_hash_chain(self) -> tuple[bool, int, str]:
+        """Verify the SHA-256 hash chain in events.jsonl for tamper detection."""
+        status = self.status()
+        if not status.available or not status.vault_path:
+            return False, 0, status.reason or "Vault is unavailable."
+        jsonl_path = Path(status.vault_path) / "logs" / "events.jsonl"
+        if not jsonl_path.exists():
+            return True, 0, "No events logged yet."
+        try:
+            lines = jsonl_path.read_text(encoding="utf-8").splitlines()
+        except OSError as exc:
+            return False, 0, f"Could not read events.jsonl: {exc}"
+        expected_prev = "GENESIS"
+        checked = 0
+        for index, raw in enumerate(lines, start=1):
+            if not raw.strip():
+                continue
+            try:
+                data = json.loads(raw)
+            except json.JSONDecodeError as exc:
+                return False, checked, f"Corrupt JSON on line {index}: {exc}"
+            if not isinstance(data, dict):
+                return False, checked, f"Non-object entry on line {index}."
+            if "record_hash" not in data:
+                # Legacy unchained entry before hash_chain was enabled.
+                continue
+            actual_prev = data.get("prev_hash")
+            actual_hash = data.get("record_hash")
+            if actual_prev != expected_prev:
+                return False, checked, f"Hash chain broken at line {index} (event {data.get('event_id', '?')}): prev_hash mismatch."
+            computed = self._compute_record_hash(data, expected_prev)
+            if actual_hash != computed:
+                return False, checked, f"Tampering detected at line {index} (event {data.get('event_id', '?')}): record_hash mismatch."
+            expected_prev = actual_hash
+            checked += 1
+        return True, checked, f"Verified {checked} hash-chained record(s) with no tampering detected."
+
+    def prune_captures(self) -> tuple[int, int]:
+        """Enforce retention_days and max_captures_mb on the vault captures directory."""
+        retention_days = self.settings.retention_days
+        max_mb = self.settings.max_captures_mb
+        if retention_days <= 0 and max_mb <= 0:
+            return 0, 0
+        status = self.status()
+        if not status.available or not status.vault_path:
+            return 0, 0
+        captures_dir = Path(status.vault_path) / "captures"
+        if not captures_dir.is_dir():
+            return 0, 0
+        entries: list[tuple[float, int, Path]] = []
+        for item in captures_dir.iterdir():
+            if not item.is_file() or item.suffix.lower() not in {".jpg", ".jpeg", ".png"}:
+                continue
+            try:
+                st = item.stat()
+            except OSError:
+                continue
+            entries.append((st.st_mtime, st.st_size, item))
+        entries.sort(key=lambda entry: entry[0])  # oldest first
+        deleted = 0
+        freed = 0
+        now = time.time()
+        kept: list[tuple[float, int, Path]] = []
+        if retention_days > 0:
+            cutoff = now - (retention_days * 86400)
+            for mtime, size, path in entries:
+                if mtime < cutoff:
+                    try:
+                        path.unlink(missing_ok=True)
+                        deleted += 1
+                        freed += size
+                    except OSError:
+                        kept.append((mtime, size, path))
+                else:
+                    kept.append((mtime, size, path))
+        else:
+            kept = entries
+        if max_mb > 0:
+            limit_bytes = max_mb * 1024 * 1024
+            total = sum(size for _, size, _ in kept)
+            for _mtime, size, path in kept:
+                if total <= limit_bytes:
+                    break
+                try:
+                    path.unlink(missing_ok=True)
+                    deleted += 1
+                    freed += size
+                    total -= size
+                except OSError:
+                    continue
+        return deleted, freed
+
+    def storage_stats(self) -> dict[str, object]:
+        """Return capture/log counts and byte usage for UI and CLI display."""
+        status = self.status()
+        captures_count = 0
+        captures_bytes = 0
+        logs_bytes = 0
+        if status.available and status.vault_path:
+            root = Path(status.vault_path)
+            cap_dir = root / "captures"
+            if cap_dir.is_dir():
+                for item in cap_dir.iterdir():
+                    if item.is_file():
+                        try:
+                            captures_bytes += item.stat().st_size
+                            captures_count += 1
+                        except OSError:
+                            pass
+            log_dir = root / "logs"
+            if log_dir.is_dir():
+                for item in log_dir.rglob("*"):
+                    if item.is_file():
+                        try:
+                            logs_bytes += item.stat().st_size
+                        except OSError:
+                            pass
+        pending_count = 0
+        if self.pending_path.exists():
+            try:
+                pending_count = sum(1 for line in self.pending_path.read_text(encoding="utf-8").splitlines() if line.strip())
+            except OSError:
+                pass
+        return {
+            "mode": "local" if self.is_local_mode else "external",
+            "available": status.available,
+            "vault_path": status.vault_path,
+            "captures_count": captures_count,
+            "captures_bytes": captures_bytes,
+            "logs_bytes": logs_bytes,
+            "pending_count": pending_count,
+        }
 
     @contextmanager
     def _exclusive(self, timeout: float = 15.0) -> Iterator[None]:
@@ -229,7 +436,9 @@ class VaultStorage:
                     file_lock.release()
 
     def status(self) -> VolumeStatus:
-        """Re-check mount identity at use time; a previously mounted path can vanish."""
+        """Re-check local disk or external mount identity at use time."""
+        if self.is_local_mode:
+            return self._local_status()
         try:
             return self._status_provider(self.settings)
         except Exception as exc:  # adapter errors should fail closed
@@ -467,7 +676,16 @@ class VaultStorage:
                     "application": "TripWire OS",
                     "vault_id": str(uuid.uuid4()),
                 }, indent=2).encode("utf-8") + b"\n"
-                if os.name == "nt":
+                if self.is_local_mode:
+                    self._prepare_local_vault(root)
+                    marker = root / ".tripwire-vault.json"
+                    if not marker.exists():
+                        fd = os.open(str(marker), os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+                        with os.fdopen(fd, "wb") as handle:
+                            handle.write(marker_payload)
+                            handle.flush()
+                            os.fsync(handle.fileno())
+                elif os.name == "nt":
                     self._windows_prepare_vault(status)
                     marker = root / ".tripwire-vault.json"
                     if not self._windows_exists(marker, status):
@@ -499,6 +717,17 @@ class VaultStorage:
             return False, status.reason
         test_name = f".tripwire-write-test-{uuid.uuid4().hex}.tmp"
         try:
+            if self.is_local_mode:
+                root = Path(status.vault_path)
+                self._prepare_local_vault(root)
+                test_path = root / test_name
+                fd = os.open(str(test_path), os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+                with os.fdopen(fd, "wb") as handle:
+                    handle.write(b"TripWire vault write test\n")
+                    handle.flush()
+                    os.fsync(handle.fileno())
+                test_path.unlink(missing_ok=True)
+                return True, "Local vault is writable; temporary test file removed."
             if os.name == "nt":
                 test_path = Path(status.vault_path) / test_name
                 self._windows_prepare_vault(status)
@@ -510,7 +739,7 @@ class VaultStorage:
                     os.unlink(test_name, dir_fd=root_fd)
             return True, "External volume is writable; temporary test file removed."
         except OSError as exc:
-            return False, f"External volume write test failed: {exc}"
+            return False, f"Vault write test failed: {exc}"
 
     def capture_target(self, event_id: str, allow_local_capture: bool = False) -> tuple[Path | None, str | None]:
         """Reserve a destination for a capture; caller writes only after this check."""
@@ -518,7 +747,9 @@ class VaultStorage:
         if status.available and status.vault_path:
             target_dir = Path(status.vault_path) / "captures"
             try:
-                if os.name == "nt":
+                if self.is_local_mode:
+                    self._prepare_local_vault(Path(status.vault_path))
+                elif os.name == "nt":
                     self._windows_prepare_vault(status)
                 else:
                     with self._external_tree(status):
@@ -564,18 +795,41 @@ class VaultStorage:
 
         status = self.status()
         if not status.available or not status.vault_path:
-            raise OSError(status.reason or "External volume became unavailable before the capture was written.")
+            raise OSError(status.reason or "Vault became unavailable before the capture was written.")
         expected_capture_dir = Path(status.vault_path) / "captures"
+        if self.is_local_mode:
+            self._safe_file_component(path.name)
+            if path.parent.resolve(strict=False) != expected_capture_dir.resolve(strict=False):
+                raise OSError("Capture destination is outside the configured local vault.")
+            self._prepare_local_vault(Path(status.vault_path))
+            fd = os.open(str(path), os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+            with os.fdopen(fd, "wb") as handle:
+                handle.write(payload)
+                handle.flush()
+                os.fsync(handle.fileno())
+            try:
+                self.prune_captures()
+            except OSError:
+                pass
+            return
         if os.name == "nt":
             if ntpath.normcase(ntpath.normpath(str(path.parent.absolute()))) != ntpath.normcase(ntpath.normpath(str(expected_capture_dir.absolute()))):
                 raise OSError("Capture destination is outside the configured vault.")
             self._windows_write_bytes(path, payload, status, exclusive=True)
+            try:
+                self.prune_captures()
+            except OSError:
+                pass
             return
 
         if path.parent != expected_capture_dir or path.name in {"", ".", ".."} or "/" in path.name or "\\" in path.name:
             raise OSError("Capture destination is outside the configured vault.")
         with self._external_tree(status) as (_root, _root_fd, _logs_fd, _events_fd, captures_fd):
             self._write_bytes_at(captures_fd, path.name, payload, exclusive=True)
+        try:
+            self.prune_captures()
+        except OSError:
+            pass
 
     def remove_capture(self, destination: str | Path) -> None:
         """Remove a partial capture without following a stale mount-point path."""
@@ -593,8 +847,13 @@ class VaultStorage:
 
         status = self.status()
         if not status.available or not status.vault_path:
-            raise OSError(status.reason or "External volume became unavailable before capture cleanup.")
+            raise OSError(status.reason or "Vault became unavailable before capture cleanup.")
         expected_dir = Path(status.vault_path) / "captures"
+        if self.is_local_mode:
+            if path.parent.resolve(strict=False) != expected_dir.resolve(strict=False):
+                raise OSError("Capture cleanup path is outside the configured local vault.")
+            path.unlink(missing_ok=True)
+            return
         if os.name == "nt":
             if ntpath.normcase(ntpath.normpath(str(path.parent.absolute()))) != ntpath.normcase(ntpath.normpath(str(expected_dir.absolute()))):
                 raise OSError("Capture cleanup path is outside the configured vault.")
@@ -628,13 +887,13 @@ class VaultStorage:
 
             root = Path(status.vault_path)
             try:
-                if os.name == "nt" and not self._aggregates_checked:
+                if not self.is_local_mode and os.name == "nt" and not self._aggregates_checked:
                     self._windows_prepare_vault(status)
                     self._repair_aggregates(root, status)
                     self._aggregates_checked = True
                 self._flush_pending(root)
                 self._write_event(root, event)
-                return True, "Evidence event saved to external vault."
+                return True, "Evidence event saved to local vault." if self.is_local_mode else "Evidence event saved to external vault."
             except OSError as exc:
                 # A removable disk can disappear between validation and write;
                 # rebuild aggregate logs from canonical per-event records on retry.
@@ -652,6 +911,38 @@ class VaultStorage:
             safe_id = uuid.uuid4().hex
         canonical_name = f"{safe_id}.json"
 
+        if self.is_local_mode:
+            self._prepare_local_vault(root)
+            logs = root / "logs"
+            canonical = logs / "events" / canonical_name
+            if canonical.exists():
+                return
+            chained = self._chain_record(record, logs / "events.jsonl")
+            payload = json.dumps(chained, ensure_ascii=False, indent=2, default=str).encode("utf-8") + b"\n"
+            fd = os.open(str(canonical), os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+            with os.fdopen(fd, "wb") as handle:
+                handle.write(payload)
+                handle.flush()
+                os.fsync(handle.fileno())
+            line = json.dumps(chained, ensure_ascii=False, separators=(",", ":"), default=str).encode("utf-8") + b"\n"
+            jsonl_path = logs / "events.jsonl"
+            with jsonl_path.open("ab") as handle:
+                handle.write(line)
+                handle.flush()
+                os.fsync(handle.fileno())
+            csv_path = logs / "events.csv"
+            write_header = not csv_path.exists() or csv_path.stat().st_size == 0
+            buffer = io.StringIO(newline="")
+            writer = csv.DictWriter(buffer, fieldnames=CSV_FIELDS, extrasaction="ignore")
+            if write_header:
+                writer.writeheader()
+            writer.writerow(self._csv_row(chained))
+            with csv_path.open("ab") as handle:
+                handle.write(buffer.getvalue().encode("utf-8"))
+                handle.flush()
+                os.fsync(handle.fileno())
+            return
+
         if os.name != "nt":
             status = self.status()
             if not status.available:
@@ -665,14 +956,15 @@ class VaultStorage:
                     return
                 except FileNotFoundError:
                     pass
-                payload = json.dumps(record, ensure_ascii=False, indent=2, default=str).encode("utf-8") + b"\n"
+                chained = self._chain_record(record, root / "logs" / "events.jsonl")
+                payload = json.dumps(chained, ensure_ascii=False, indent=2, default=str).encode("utf-8") + b"\n"
                 try:
                     self._write_bytes_at(events_fd, canonical_name, payload, exclusive=True)
                 except FileExistsError:
                     return
                 # Canonical per-event JSON is authoritative. Aggregates can be rebuilt
                 # from it after interruption between the following appends.
-                line = json.dumps(record, ensure_ascii=False, separators=(",", ":"), default=str).encode("utf-8") + b"\n"
+                line = json.dumps(chained, ensure_ascii=False, separators=(",", ":"), default=str).encode("utf-8") + b"\n"
                 self._append_bytes_at(logs_fd, "events.jsonl", line)
                 csv_path_exists = False
                 try:
@@ -684,7 +976,7 @@ class VaultStorage:
                 writer = csv.DictWriter(buffer, fieldnames=CSV_FIELDS, extrasaction="ignore")
                 if not csv_path_exists:
                     writer.writeheader()
-                writer.writerow(self._csv_row(record))
+                writer.writerow(self._csv_row(chained))
                 self._append_bytes_at(logs_fd, "events.csv", buffer.getvalue().encode("utf-8"))
             return
 
@@ -697,18 +989,19 @@ class VaultStorage:
         canonical = records / canonical_name
         if self._windows_exists(canonical, current):
             return
-        payload = json.dumps(record, ensure_ascii=False, indent=2, default=str).encode("utf-8") + b"\n"
+        chained = self._chain_record(record, logs / "events.jsonl")
+        payload = json.dumps(chained, ensure_ascii=False, indent=2, default=str).encode("utf-8") + b"\n"
         try:
             self._windows_atomic_write(canonical, payload, current, replace=False)
         except FileExistsError:
             return
 
-        line = json.dumps(record, ensure_ascii=False, separators=(",", ":"), default=str).encode("utf-8") + b"\n"
+        line = json.dumps(chained, ensure_ascii=False, separators=(",", ":"), default=str).encode("utf-8") + b"\n"
         self._windows_write_bytes(logs / "events.jsonl", line, current, exclusive=False, append=True)
         header_buffer = io.StringIO(newline="")
         csv.DictWriter(header_buffer, fieldnames=CSV_FIELDS, extrasaction="ignore").writeheader()
         row_buffer = io.StringIO(newline="")
-        csv.DictWriter(row_buffer, fieldnames=CSV_FIELDS, extrasaction="ignore").writerow(self._csv_row(record))
+        csv.DictWriter(row_buffer, fieldnames=CSV_FIELDS, extrasaction="ignore").writerow(self._csv_row(chained))
         self._windows_write_bytes(
             logs / "events.csv", row_buffer.getvalue().encode("utf-8"), current,
             exclusive=False, append=True, empty_prefix=header_buffer.getvalue().encode("utf-8"),
@@ -819,6 +1112,27 @@ class VaultStorage:
             except OSError:
                 pass
 
+    def _migrate_fallback_capture(self, root: Path, event: TripWireEvent) -> None:
+        """Move a local-fallback capture into the primary vault when flushing pending events."""
+        if not event.file_path or not event.file_path.startswith("fallback:/captures/"):
+            return
+        filename = event.file_path[len("fallback:/captures/"):]
+        self._safe_file_component(filename)
+        source = self.state_dir / "local-evidence" / "captures" / filename
+        if not source.is_file():
+            return
+        payload = source.read_bytes()
+        destination = root / "captures" / filename
+        try:
+            self.write_capture(destination, payload)
+        except FileExistsError:
+            pass
+        event.file_path = f"captures/{filename}"
+        try:
+            source.unlink(missing_ok=True)
+        except OSError:
+            pass
+
     def _flush_pending(self, root: Path) -> None:
         if not self.pending_path.exists():
             return
@@ -830,6 +1144,7 @@ class VaultStorage:
         for line in lines:
             try:
                 event = TripWireEvent.from_record(json.loads(line))
+                self._migrate_fallback_capture(root, event)
                 self._write_event(root, event)
             except OSError:
                 self._aggregates_checked = False
@@ -923,7 +1238,9 @@ class VaultStorage:
             except OSError:
                 external_lines = []
             fresh = self.status()
-            if os.name == "nt":
+            if self.is_local_mode:
+                same_volume = fresh.available and fresh.vault_path == status.vault_path
+            elif os.name == "nt":
                 same_volume = self._same_windows_volume(status, fresh)
             else:
                 same_volume = (
@@ -964,7 +1281,7 @@ class VaultStorage:
                 return None
             if not resolved_candidate.is_file():
                 return None
-            if not file_path.startswith("fallback:/"):
+            if not file_path.startswith("fallback:/") and not self.is_local_mode:
                 fresh = self.status()
                 if not fresh.available or fresh.vault_path != str(root) or (fresh.uuid or "").casefold() != (status.uuid or "").casefold():
                     return None

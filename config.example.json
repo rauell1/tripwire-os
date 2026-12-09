@@ -12,17 +12,24 @@
     "enabled": false,
     "device_index": 0,
     "capture_on": [
-      "LOGIN_FAILED"
+      "LOGIN_FAILED",
+      "USB_STORAGE_CONNECTED"
     ],
-    "allow_capture_without_external_storage": false
+    "allow_capture_without_external_storage": false,
+    "warmup_frames": 4
   },
   "storage": {
+    "mode": "local",
+    "local_path": null,
     "mount_path": null,
     "vault_name": "TripWire_Vault",
     "expected_label": null,
     "expected_uuid": null,
     "minimum_free_mb": 100,
-    "allow_unverified_mount": false
+    "allow_unverified_mount": false,
+    "retention_days": 30,
+    "max_captures_mb": 500,
+    "hash_chain": true
   },
   "monitors": {
     "windows_security": true,
@@ -33,5 +40,15 @@
   },
   "alerts": {
     "desktop_notifications": true
+  },
+  "server": {
+    "enabled": false,
+    "url": null,
+    "device_id": null,
+    "device_token": null,
+    "upload_images": true,
+    "allow_remote_lock": false,
+    "sync_interval_seconds": 15,
+    "verify_tls": true
   }
 }

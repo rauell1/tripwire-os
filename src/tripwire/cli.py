@@ -20,8 +20,10 @@ from .config import ConfigError, AppConfig, default_config_path, default_state_d
 from .hardening.profile import inspect_host
 from .models import TripWireEvent
 from .monitors.factory import create_monitors
+from .core.autostart import autostart_status, install_autostart, uninstall_autostart
 from .core.engine import TripWireEngine
 from .core.instance import agent_lock, clear_stop_request, stop_file, write_agent_status
+from .core.sync import FleetSyncClient
 from .core.updater import (
     PAGES_URL,
     UpdateError,
@@ -62,12 +64,40 @@ def build_parser() -> argparse.ArgumentParser:
     _add_config_argument(protection)
     protection.add_argument("--json", action="store_true", help="Print machine-readable JSON.")
 
-    vault = subparsers.add_parser("vault", help="Check or initialize the configured external vault.")
+    vault = subparsers.add_parser("vault", help="Check, initialize, verify, or prune the configured vault.")
     _add_config_argument(vault)
     vault_sub = vault.add_subparsers(dest="vault_command", required=True)
-    check = vault_sub.add_parser("check", help="Verify volume identity, space, and optionally write access.")
+    check = vault_sub.add_parser("check", help="Verify vault space and optionally write access.")
     check.add_argument("--write-test", action="store_true", help="Create, flush, and remove a temporary test file.")
     vault_sub.add_parser("init", help="Create the TripWire_Vault folder layout.")
+    vault_sub.add_parser("verify", help="Verify the SHA-256 tamper-evident hash chain in events.jsonl.")
+    vault_sub.add_parser("prune", help="Enforce retention_days and max_captures_mb on vault captures.")
+
+    autostart = subparsers.add_parser("autostart", help="Manage user-session auto-start (Windows, Linux systemd, macOS launchd).")
+    _add_config_argument(autostart)
+    autostart_sub = autostart.add_subparsers(dest="autostart_command", required=True)
+    autostart_sub.add_parser("status", help="Check whether auto-start is installed.")
+    autostart_sub.add_parser("install", help="Install user-session auto-start.")
+    autostart_sub.add_parser("uninstall", help="Remove user-session auto-start.")
+
+    server = subparsers.add_parser("server", help="Run the self-hosted Fleet Server or connect this laptop to one.")
+    _add_config_argument(server)
+    server_sub = server.add_subparsers(dest="server_command", required=True)
+    srv_start = server_sub.add_parser("start", help="Start the self-hosted Fleet Server and web dashboard.")
+    srv_start.add_argument("--host", default="127.0.0.1", help="Bind address (default: 127.0.0.1; use 0.0.0.0 for LAN/VPS).")
+    srv_start.add_argument("--port", type=int, default=8787, help="TCP port (default: 8787).")
+    srv_start.add_argument("--data-dir", default=None, help="Directory for SQLite database and uploaded images.")
+    srv_start.add_argument("--secure-cookies", action="store_true", help="Set Secure flag on session cookies (use behind HTTPS).")
+
+    srv_connect = server_sub.add_parser("connect", help="Configure this laptop to sync events/images to a Fleet Server.")
+    srv_connect.add_argument("--url", required=True, help="Fleet Server base URL (e.g. https://tripwire.company.com).")
+    srv_connect.add_argument("--device-id", required=True, help="Device ID from the Fleet Console.")
+    srv_connect.add_argument("--token", required=True, help="Device token from the Fleet Console.")
+    srv_connect.add_argument("--allow-remote-lock", action="store_true", help="Allow authorized admins on the server to remotely lock this laptop.")
+    srv_connect.add_argument("--no-upload-images", action="store_true", help="Sync event metadata only without uploading captured JPEGs.")
+    srv_connect.add_argument("--insecure-tls", action="store_true", help="Disable TLS certificate verification (for self-signed dev servers only).")
+
+    server_sub.add_parser("disconnect", help="Disable Fleet Server sync and clear stored device token.")
 
     test_event = subparsers.add_parser("test-event", help="Create a synthetic event (dry-run unless explicitly requested).")
     _add_config_argument(test_event)
@@ -189,7 +219,12 @@ def _run_agent(args: argparse.Namespace, config: AppConfig) -> int:
             from .core.notify import DesktopNotifier
 
             notifier = DesktopNotifier()
-        engine = TripWireEngine(config, monitors, storage, dry_run=args.dry_run, logger=logger, notifier=notifier)
+        sync_client = None
+        if config.server.enabled and not args.dry_run:
+            sync_client = FleetSyncClient(config.server, state_dir=state_dir, logger=logger)
+        engine = TripWireEngine(
+            config, monitors, storage, dry_run=args.dry_run, logger=logger, notifier=notifier, sync_client=sync_client
+        )
         if args.once:
             try:
                 events, errors = engine.poll_once()
@@ -248,6 +283,7 @@ def _run_agent(args: argparse.Namespace, config: AppConfig) -> int:
 def _status(config: AppConfig, config_path: Path, as_json: bool) -> int:
     storage = VaultStorage(config.storage)
     vault_status = storage.status()
+    stats = storage.storage_stats()
     host = inspect_host()
     payload = {
         "version": __version__,
@@ -255,6 +291,7 @@ def _status(config: AppConfig, config_path: Path, as_json: bool) -> int:
         "camera_enabled": config.camera.enabled,
         "capture_on": config.camera.capture_on,
         "vault": {
+            "mode": config.storage.mode,
             "available": vault_status.available,
             "mount_path": vault_status.mount_path,
             "vault_path": vault_status.vault_path,
@@ -262,6 +299,14 @@ def _status(config: AppConfig, config_path: Path, as_json: bool) -> int:
             "uuid": vault_status.uuid,
             "free_mb": vault_status.free_mb,
             "reason": vault_status.reason,
+            "stats": stats,
+        },
+        "server": {
+            "enabled": config.server.enabled,
+            "url": config.server.url,
+            "device_id": config.server.device_id,
+            "upload_images": config.server.upload_images,
+            "allow_remote_lock": config.server.allow_remote_lock,
         },
         "host_protection": host.to_dict(),
     }
@@ -271,9 +316,14 @@ def _status(config: AppConfig, config_path: Path, as_json: bool) -> int:
         print(f"TripWire OS {__version__}")
         print(f"Config: {config_path}")
         print(f"Camera capture: {'enabled' if config.camera.enabled else 'disabled (safe default)'}")
-        print(f"Vault: {'READY' if vault_status.available else 'NOT READY'} - {vault_status.reason}")
+        print(f"Vault ({config.storage.mode}): {'READY' if vault_status.available else 'NOT READY'} - {vault_status.reason}")
         if vault_status.vault_path:
-            print(f"Vault path: {vault_status.vault_path}")
+            print(f"Vault path: {vault_status.vault_path} ({stats['captures_count']} captures, {stats['captures_bytes'] / (1024 * 1024):.1f} MB)")
+        if config.server.enabled:
+            lock_note = "remote lock ENABLED" if config.server.allow_remote_lock else "remote lock disabled"
+            print(f"Fleet server: {config.server.url} (device {config.server.device_id or 'unassigned'}, {lock_note})")
+        else:
+            print("Fleet server: disabled (local-only)")
         print("\n" + host.summary())
     return 0
 
@@ -293,8 +343,16 @@ def _run_vault(args: argparse.Namespace, config: AppConfig) -> int:
             return 0
         print(f"Vault not initialized: {status.reason}", file=sys.stderr)
         return 2
+    if args.vault_command == "verify":
+        ok, count, message = storage.verify_hash_chain()
+        print(f"Hash chain verification: {'PASS' if ok else 'FAIL'} ({count} checked) - {message}")
+        return 0 if ok else 2
+    if args.vault_command == "prune":
+        deleted, freed = storage.prune_captures()
+        print(f"Pruned {deleted} capture(s), freed {freed / (1024 * 1024):.2f} MB.")
+        return 0
     status = storage.status()
-    print(f"External vault: {'READY' if status.available else 'NOT READY'}")
+    print(f"Vault ({config.storage.mode}): {'READY' if status.available else 'NOT READY'}")
     print(f"Reason: {status.reason}")
     if status.vault_path:
         print(f"Path: {status.vault_path}")
@@ -306,6 +364,48 @@ def _run_vault(args: argparse.Namespace, config: AppConfig) -> int:
         ok, message = storage.test_write()
         print(f"Write test: {'PASS' if ok else 'FAIL'} - {message}")
         return 0 if ok else 2
+    return 0
+
+
+def _run_autostart(args: argparse.Namespace, config_path: Path) -> int:
+    if args.autostart_command == "status":
+        installed, message = autostart_status()
+        print(message)
+        return 0 if installed else 1
+    if args.autostart_command == "install":
+        ok, message = install_autostart(config_path)
+        print(message)
+        return 0 if ok else 2
+    ok, message = uninstall_autostart()
+    print(message)
+    return 0 if ok else 2
+
+
+def _run_server(args: argparse.Namespace, config_path: Path) -> int:
+    if args.server_command == "start":
+        from .server import run_fleet_server
+
+        data_dir = Path(args.data_dir).expanduser() if args.data_dir else (default_state_dir() / "fleet-server")
+        run_fleet_server(host=args.host, port=args.port, data_dir=data_dir, secure_cookies=args.secure_cookies)
+        return 0
+    config = load_config(config_path)
+    if args.server_command == "connect":
+        config.server.enabled = True
+        config.server.url = args.url.strip().rstrip("/")
+        config.server.device_id = args.device_id.strip()
+        config.server.device_token = args.token.strip()
+        config.server.allow_remote_lock = bool(args.allow_remote_lock)
+        config.server.upload_images = not bool(args.no_upload_images)
+        config.server.verify_tls = not bool(args.insecure_tls)
+        saved = save_config(config, config_path)
+        print(f"Connected to Fleet Server {config.server.url} as {config.server.device_id} (saved to {saved}).")
+        print(f"Remote lock: {'ENABLED' if config.server.allow_remote_lock else 'disabled'}")
+        return 0
+    config.server.enabled = False
+    config.server.device_token = None
+    config.server.allow_remote_lock = False
+    saved = save_config(config, config_path)
+    print(f"Disconnected from Fleet Server (saved to {saved}).")
     return 0
 
 
@@ -374,7 +474,7 @@ def _run_update(args: argparse.Namespace) -> int:
         return 2
 
 
-_KNOWN_COMMANDS = {"init", "agent", "status", "protection-check", "vault", "test-event", "gui", "update"}
+_KNOWN_COMMANDS = {"init", "agent", "status", "protection-check", "vault", "autostart", "server", "test-event", "gui", "update"}
 
 
 def _normalize_frozen_argv(argv: list[str]) -> list[str]:
@@ -421,11 +521,17 @@ def main(argv: list[str] | None = None) -> int:
                 print(f"Existing config backed up to: {backup}")
             saved = save_config(AppConfig(), path)
             print(f"Created safe-default config: {saved}")
-            print("Camera capture is disabled by default. Configure a verified external vault before enabling it.")
+            print("Local vault mode is active by default (no permanent USB required). Camera capture is disabled until you opt in.")
             return 0
 
         if args.command == "update":
             return _run_update(args)
+        if args.command == "server":
+            config_path = Path(args.config).expanduser() if getattr(args, "config", None) else default_config_path()
+            return _run_server(args, config_path)
+        if args.command == "autostart":
+            config_path = Path(args.config).expanduser() if getattr(args, "config", None) else default_config_path()
+            return _run_autostart(args, config_path)
         config, config_path = _load_for_args(args)
         if args.command == "agent":
             return _run_agent(args, config)
@@ -448,10 +554,26 @@ def main(argv: list[str] | None = None) -> int:
             return 0
         parser.error("Unknown command")
     except ConfigError as exc:
-        print(f"Configuration error: {exc}", file=sys.stderr)
+        message = f"Configuration error: {exc}"
+        print(message, file=sys.stderr)
+        if args.command == "gui" and getattr(sys, "frozen", False) and sys.platform == "win32":
+            try:
+                import ctypes
+
+                ctypes.windll.user32.MessageBoxW(0, message, "TripWire OS", 0x10)
+            except Exception:
+                pass
         return 2
     except (OSError, RuntimeError, ValueError) as exc:
-        print(f"TripWire error: {exc}", file=sys.stderr)
+        message = f"TripWire error: {exc}"
+        print(message, file=sys.stderr)
+        if args.command == "gui" and getattr(sys, "frozen", False) and sys.platform == "win32":
+            try:
+                import ctypes
+
+                ctypes.windll.user32.MessageBoxW(0, message, "TripWire OS", 0x10)
+            except Exception:
+                pass
         return 2
     return 0
 

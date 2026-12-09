@@ -16,6 +16,7 @@ from ..storage.vault import VaultStorage
 from .camera import CameraCapture
 from .cooldown import CooldownGate
 from .notify import Alert, alert_for_event
+from .sync import FleetSyncClient
 
 
 @dataclass(slots=True)
@@ -62,6 +63,7 @@ class TripWireEngine:
         logger: logging.Logger | None = None,
         clock: Callable[[], float] = time.monotonic,
         notifier: Callable[[Alert], object] | None = None,
+        sync_client: FleetSyncClient | None = None,
     ) -> None:
         self.config = config
         self.monitors = list(monitors)
@@ -79,6 +81,7 @@ class TripWireEngine:
         # Desktop alerts (None when turned off). Lock state is followed so a USB
         # drive plugged in while the screen is locked can be called out.
         self.notifier = notifier
+        self.sync_client = sync_client
         self.screen_locked = False
 
     def poll_once(self) -> tuple[list[TripWireEvent], list[str]]:
@@ -104,7 +107,19 @@ class TripWireEngine:
             self.process_event(event)
         if not self.dry_run:
             self._flush_due_failed_login_burst()
+            if self.sync_client is not None and self.sync_client.is_configured:
+                self.sync_client.maybe_sync(
+                    resolve_capture=getattr(self.storage, "resolve_capture", None),
+                    status_info={"monitor_errors": dict(self.monitor_errors)},
+                    record_audit_event=self._record_remote_audit_event,
+                )
         return events, errors
+
+    def _record_remote_audit_event(self, event: TripWireEvent) -> None:
+        event.camera_status = "not_applicable"
+        self.storage.record_event(event)
+        if self.sync_client is not None:
+            self.sync_client.enqueue(event)
 
     def flush_pending(self) -> None:
         """Persist any in-memory failed-login burst summary before shutdown."""
@@ -160,7 +175,15 @@ class TripWireEngine:
             elif not self.cooldowns.allow(f"camera:{event_type}", self.config.agent.capture_cooldown_seconds):
                 event.camera_status = "cooldown"
             else:
-                result = self.camera.capture(target, self.config.camera.device_index, writer=self.storage.write_capture)
+                if isinstance(self.camera, CameraCapture):
+                    result = self.camera.capture(
+                        target,
+                        self.config.camera.device_index,
+                        writer=self.storage.write_capture,
+                        warmup_frames=self.config.camera.warmup_frames,
+                    )
+                else:
+                    result = self.camera.capture(target, self.config.camera.device_index, writer=self.storage.write_capture)
                 event.camera_status = result.status
                 if result.success:
                     event.file_path = logical_path
@@ -181,6 +204,8 @@ class TripWireEngine:
                 event.details["event_log_coalesced"] = True
                 event.details["burst_window_seconds"] = self.config.agent.event_log_cooldown_seconds
                 saved, message = self.storage.record_event(event)
+                if self.sync_client is not None:
+                    self.sync_client.enqueue(event)
                 if saved or message.startswith("Queued metadata locally:"):
                     if burst:
                         burst.individually_logged_count += 1
@@ -191,6 +216,8 @@ class TripWireEngine:
         saved, message = self.storage.record_event(event)
         if not saved:
             self.logger.info("Event %s: %s", event.event_id, message)
+        if self.sync_client is not None:
+            self.sync_client.enqueue(event)
         self._alert(event)
         return event
 
@@ -242,6 +269,8 @@ class TripWireEngine:
             )
             summary.camera_status = "not_applicable"
             _saved, message = self.storage.record_event(summary)
+            if self.sync_client is not None:
+                self.sync_client.enqueue(summary)
             self._alert(summary)
             self.logger.info("Coalesced %d repeated failed-login event(s): %s", unlogged_repeats, message)
         self._failed_login_burst = None

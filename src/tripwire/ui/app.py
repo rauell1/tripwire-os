@@ -74,6 +74,9 @@ EVENT_LABELS: dict[str, str] = {
     "EXTERNAL_MOUNT_REMOVED": "External Drive Ejected",
     "TEST_CAMERA_CAPTURE": "Webcam Test Photo",
     "TEST_ALERT": "Test Alert",
+    "REMOTE_LOCK_EXECUTED": "Laptop Remotely Locked",
+    "REMOTE_LOCK_DENIED": "Remote Lock Denied",
+    "REMOTE_LOCK_FAILED": "Remote Lock Failed",
 }
 
 RISK_LABELS: dict[str, str] = {
@@ -1609,7 +1612,57 @@ class TripWireApp:
 
     def _build_storage(self) -> None:
         tab = self.storage_tab
-        quick_box, _ = self._section(tab, "Quick external drive setup", "Recommended")
+        mode_box, _ = self._section(tab, "Vault mode, retention & Fleet Server", "Local vault works without a plugged-in USB")
+        self.storage_mode_var = tk.StringVar(value=self.config.storage.mode)
+        self.retention_days_var = tk.StringVar(value=str(self.config.storage.retention_days))
+        self.max_captures_mb_var = tk.StringVar(value=str(self.config.storage.max_captures_mb))
+        self.server_enabled_var = tk.BooleanVar(value=self.config.server.enabled)
+        self.server_url_var = tk.StringVar(value=self.config.server.url or "")
+        self.server_device_id_var = tk.StringVar(value=self.config.server.device_id or "")
+        self.server_token_var = tk.StringVar(value=self.config.server.device_token or "")
+        self.server_upload_images_var = tk.BooleanVar(value=self.config.server.upload_images)
+        self.server_remote_lock_var = tk.BooleanVar(value=self.config.server.allow_remote_lock)
+
+        mode_row = ttk.Frame(mode_box)
+        mode_row.pack(fill="x", pady=(0, self.px(6)))
+        ttk.Label(mode_row, text="Storage mode:").pack(side="left", padx=(0, self.px(8)))
+        ttk.Radiobutton(mode_row, text="Local Vault (no USB needed)", value="local", variable=self.storage_mode_var).pack(side="left", padx=(0, self.px(12)))
+        ttk.Radiobutton(mode_row, text="External USB Vault", value="external", variable=self.storage_mode_var).pack(side="left")
+
+        ret_row = ttk.Frame(mode_box)
+        ret_row.pack(fill="x", pady=(0, self.px(8)))
+        ttk.Label(ret_row, text="Keep photos (days, 0=forever):").pack(side="left", padx=(0, self.px(6)))
+        ttk.Entry(ret_row, textvariable=self.retention_days_var, width=6).pack(side="left", padx=(0, self.px(14)))
+        ttk.Label(ret_row, text="Max captures (MB, 0=unlimited):").pack(side="left", padx=(0, self.px(6)))
+        ttk.Entry(ret_row, textvariable=self.max_captures_mb_var, width=8).pack(side="left")
+
+        srv_form = ttk.Frame(mode_box)
+        srv_form.pack(fill="x", pady=(self.px(4), self.px(6)))
+        ttk.Checkbutton(srv_form, text="Sync events & photos to TripWire Fleet Server", variable=self.server_enabled_var).grid(
+            row=0, column=0, columnspan=2, sticky="w", pady=(0, self.px(4))
+        )
+        ttk.Label(srv_form, text="Server URL").grid(row=1, column=0, sticky="w", padx=(0, self.px(8)), pady=self.px(3))
+        ttk.Entry(srv_form, textvariable=self.server_url_var, width=44).grid(row=1, column=1, sticky="ew", pady=self.px(3))
+        ttk.Label(srv_form, text="Device ID").grid(row=2, column=0, sticky="w", padx=(0, self.px(8)), pady=self.px(3))
+        ttk.Entry(srv_form, textvariable=self.server_device_id_var, width=32).grid(row=2, column=1, sticky="w", pady=self.px(3))
+        ttk.Label(srv_form, text="Device Token").grid(row=3, column=0, sticky="w", padx=(0, self.px(8)), pady=self.px(3))
+        ttk.Entry(srv_form, textvariable=self.server_token_var, width=44, show="*").grid(row=3, column=1, sticky="ew", pady=self.px(3))
+        ttk.Checkbutton(srv_form, text="Upload captured webcam photos to server", variable=self.server_upload_images_var).grid(
+            row=4, column=0, columnspan=2, sticky="w", pady=self.px(2)
+        )
+        ttk.Checkbutton(srv_form, text="Allow authorized Fleet Server admins to remotely lock this laptop", variable=self.server_remote_lock_var).grid(
+            row=5, column=0, columnspan=2, sticky="w", pady=self.px(2)
+        )
+        srv_form.columnconfigure(1, weight=1)
+
+        mode_actions = ttk.Frame(mode_box)
+        mode_actions.pack(anchor="w", pady=(self.px(6), 0))
+        ttk.Button(mode_actions, text="Save Vault & Server Settings", style="Accent.TButton",
+                   command=self._save_vault_and_server_settings).pack(side="left")
+        ttk.Button(mode_actions, text="Verify Log Integrity", command=self._verify_vault_integrity).pack(side="left", padx=self.px(8))
+        ttk.Button(mode_actions, text="Open Vault Folder", command=self._open_vault).pack(side="left", padx=self.px(4))
+
+        quick_box, _ = self._section(tab, "Optional external USB drive setup", "Only needed in External USB Vault mode")
         self.candidate_var = tk.StringVar(value="")
         picker_row = ttk.Frame(quick_box)
         picker_row.pack(fill="x")
@@ -3099,6 +3152,34 @@ class TripWireApp:
                 messagebox.showwarning("Vault created, write test failed", write_msg, parent=self.root)
         except Exception as exc:
             messagebox.showerror("Could not set up vault", str(exc), parent=self.root)
+
+    def _save_vault_and_server_settings(self) -> None:
+        try:
+            self.config.storage.mode = self.storage_mode_var.get()
+            self.config.storage.retention_days = int(self.retention_days_var.get().strip() or "0")
+            self.config.storage.max_captures_mb = int(self.max_captures_mb_var.get().strip() or "0")
+            self.config.server.enabled = bool(self.server_enabled_var.get())
+            self.config.server.url = self.server_url_var.get().strip().rstrip("/") or None
+            self.config.server.device_id = self.server_device_id_var.get().strip() or None
+            self.config.server.device_token = self.server_token_var.get().strip() or None
+            self.config.server.upload_images = bool(self.server_upload_images_var.get())
+            self.config.server.allow_remote_lock = bool(self.server_remote_lock_var.get())
+            self._save_config()
+            self._request_refresh()
+            messagebox.showinfo(
+                "Vault & Fleet settings saved",
+                "Saved storage mode, retention limits, and Fleet Server settings. Restart the background agent if it is already running.",
+                parent=self.root,
+            )
+        except Exception as exc:
+            messagebox.showerror("Could not save settings", str(exc), parent=self.root)
+
+    def _verify_vault_integrity(self) -> None:
+        ok, count, message = self.storage.verify_hash_chain()
+        if ok:
+            messagebox.showinfo("Log integrity verified", f"{message} ({count} checked).", parent=self.root)
+        else:
+            messagebox.showwarning("Log integrity check failed", message, parent=self.root)
 
     def _save_storage_settings(self) -> None:
         self.config.storage.mount_path = self.mount_path_var.get().strip() or None

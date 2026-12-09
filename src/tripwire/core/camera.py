@@ -26,6 +26,7 @@ class CameraCapture:
         destination: str | Path,
         device_index: int = 0,
         writer: Callable[[Path, bytes], None] | None = None,
+        warmup_frames: int = 4,
     ) -> CaptureResult:
         """Take one still without disabling OS indicators or privacy permissions.
 
@@ -43,6 +44,9 @@ class CameraCapture:
             capture = cv2.VideoCapture(device_index)
             if not capture.isOpened():
                 return CaptureResult(False, "camera_unavailable", message="Camera could not be opened; check permissions, privacy switch, and session state.")
+            # Discard initial warm-up frames so auto-exposure and focus settle.
+            for _ in range(max(0, int(warmup_frames))):
+                capture.read()
             ok, frame = capture.read()
             if not ok or frame is None:
                 return CaptureResult(False, "camera_read_failed", message="Camera opened but did not provide a frame.")

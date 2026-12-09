@@ -92,32 +92,52 @@ tripwire gui
 
 Or run directly from a checkout with `PYTHONPATH=src python -m tripwire ...` (PowerShell: `$env:PYTHONPATH='src'; python -m tripwire ...`).
 
-## External storage vault (`TripWire_Vault/`)
+## Storage vault (`TripWire_Vault/`) & Fleet Server
 
-Set `storage.mount_path` to the **mounted volume root** (for example `E:\` or `/media/alex/SECURE_USB`), not the `TripWire_Vault` subfolder. Set `expected_label` or `expected_uuid` for the selected volume; the **Storage** tab fills these automatically when exposed by the OS.
+TripWire OS defaults to **Local Vault mode** (`storage.mode: "local"`), storing captured photos and tamper-evident hash-chained logs directly in your per-user local state folder (`%LOCALAPPDATA%\TripWire\TripWire_Vault\` on Windows or `~/.local/state/tripwire/TripWire_Vault/` on Linux/macOS), so no permanently plugged-in USB drive is required. USB monitoring remains active to detect unauthorized USB drives inserted into the laptop.
 
-By default Windows, Linux, and macOS all require a matching configured volume identity (Windows uses the volume label/serial, Linux uses the filesystem label/UUID, macOS uses the volume label/UUID under `/Volumes`). On Windows, file writes verify the opened handle's volume serial before writing payload bytes so a stale drive letter cannot redirect a capture to the system disk.
+- **Retention & quotas:** `storage.retention_days` (default `30`) and `storage.max_captures_mb` (default `500`) automatically prune old captures.
+- **Tamper-evident logs:** `storage.hash_chain` (default `true`) chains every record in `logs/events.jsonl` with SHA-256 (`prev_hash` / `record_hash`). Run `tripwire vault verify` or click **Verify Log Integrity** in the app to check for tampering.
+- **Optional External USB Vault:** Set `storage.mode: "external"` and `storage.mount_path` to a mounted external volume root (for example `E:\` or `/media/alex/SECURE_USB`) if you prefer external-only evidence storage. On Windows, external writes verify the opened handle's volume serial before writing payload bytes.
 
 ```text
-<mounted-volume>/TripWire_Vault/
+<vault-root>/TripWire_Vault/
   captures/                    timestamped JPEGs (only when opted in)
-  logs/events.jsonl            structured append-only event stream
+  logs/events.jsonl            SHA-256 hash-chained append-only event stream
   logs/events.csv              spreadsheet-friendly index
   logs/events/<event-id>.json  canonical per-event records
 ```
 
-When the external drive is unplugged, event metadata is queued in the OS user's local TripWire state directory and flushed when the verified drive returns. No images are saved locally unless `camera.allow_capture_without_external_storage` is explicitly set to `true`.
+### Self-hosted Fleet Server & Remote Lock
+
+Run a zero-dependency self-hosted server (`SQLite` + built-in Web Dashboard) to monitor multiple company or personal laptops, review synced events and captured photos, and issue password-confirmed **Remote Lock** commands:
+
+```bash
+# 1. Start the Fleet Server (open http://127.0.0.1:8787 in a browser to create an admin account & enroll laptops)
+tripwire server start --host 0.0.0.0 --port 8787
+
+# 2. On each laptop, connect using the one-time token from the Fleet Console
+tripwire server connect --url "https://tripwire.example.com" --device-id "dev-..." --token "tw_..." --allow-remote-lock
+```
+
+Remote lock is **opt-in per laptop** (`server.allow_remote_lock: false` by default) and requires the administrator to re-enter their password in the Fleet Console before queueing a `LOCK_WORKSTATION` command. Every remote lock attempt (`REMOTE_LOCK_EXECUTED` / `REMOTE_LOCK_DENIED`) is logged locally and on the server.
 
 ## Agent and CLI commands
 
 ```bash
-tripwire init                          # create a safe-default config.json
+tripwire init                          # create a safe-default config.json (local vault mode)
 tripwire agent                         # run the foreground monitor (Ctrl+C to stop)
 tripwire-agent --once                  # alias for 'tripwire agent --once'
 tripwire agent --dry-run               # print detector output without writing evidence or using camera
-tripwire status                        # show config, vault, and host protection status
-tripwire vault check --write-test      # verify configured external volume, space, and write access
-tripwire vault init                    # create/verify TripWire_Vault folders on that volume
+tripwire status                        # show config, vault, fleet server, and host protection status
+tripwire vault check --write-test      # verify configured vault space and write access
+tripwire vault init                    # create/verify TripWire_Vault folders
+tripwire vault verify                  # verify SHA-256 tamper-evident hash chain in events.jsonl
+tripwire vault prune                   # enforce retention_days and max_captures_mb
+tripwire autostart status|install|uninstall  # manage user-session auto-start (Windows/Linux/macOS)
+tripwire server start                  # run the self-hosted Fleet Server & Web Dashboard
+tripwire server connect --url ... --device-id ... --token ... [--allow-remote-lock]
+tripwire server disconnect             # disable Fleet Server sync
 tripwire protection-check              # read-only OS/device encryption and boot-protection report
 tripwire test-event LOGIN_FAILED --dry-run
 tripwire update                        # check GitHub Releases and SHA-256 checksums

@@ -49,16 +49,34 @@ class CameraSettings:
     device_index: int = 0
     capture_on: list[str] = field(default_factory=lambda: ["LOGIN_FAILED"])
     allow_capture_without_external_storage: bool = False
+    warmup_frames: int = 4
 
 
 @dataclass(slots=True)
 class StorageSettings:
+    mode: str = "local"
+    local_path: str | None = None
     mount_path: str | None = None
     vault_name: str = "TripWire_Vault"
     expected_label: str | None = None
     expected_uuid: str | None = None
     minimum_free_mb: int = 100
     allow_unverified_mount: bool = False
+    retention_days: int = 30
+    max_captures_mb: int = 500
+    hash_chain: bool = True
+
+
+@dataclass(slots=True)
+class ServerSettings:
+    enabled: bool = False
+    url: str | None = None
+    device_id: str | None = None
+    device_token: str | None = None
+    upload_images: bool = True
+    allow_remote_lock: bool = False
+    sync_interval_seconds: int = 15
+    verify_tls: bool = True
 
 
 @dataclass(slots=True)
@@ -85,13 +103,14 @@ class AppConfig:
     storage: StorageSettings = field(default_factory=StorageSettings)
     monitors: MonitorSettings = field(default_factory=MonitorSettings)
     alerts: AlertSettings = field(default_factory=AlertSettings)
+    server: ServerSettings = field(default_factory=ServerSettings)
 
     @classmethod
     def from_dict(cls, data: dict[str, Any]) -> "AppConfig":
         """Build a config while rejecting unknown top-level and nested keys."""
         if not isinstance(data, dict):
             raise ConfigError("Configuration root must be a JSON object.")
-        allowed = {"version", "agent", "camera", "storage", "monitors", "alerts"}
+        allowed = {"version", "agent", "camera", "storage", "monitors", "alerts", "server"}
         unknown = set(data) - allowed
         if unknown:
             raise ConfigError(f"Unknown configuration key(s): {', '.join(sorted(unknown))}")
@@ -106,6 +125,8 @@ class AppConfig:
                 raise ConfigError(f"Unknown '{name}' setting(s): {', '.join(sorted(extra))}")
             values = {item.name: getattr(defaults, item.name) for item in model.__dataclass_fields__.values()}
             values.update(raw)
+            if name == "storage" and "mode" not in raw and raw.get("mount_path"):
+                values["mode"] = "external"
             try:
                 return model(**values)
             except (TypeError, ValueError) as exc:
@@ -125,6 +146,7 @@ class AppConfig:
                 storage=section("storage", StorageSettings, StorageSettings()),
                 monitors=section("monitors", MonitorSettings, MonitorSettings()),
                 alerts=section("alerts", AlertSettings, AlertSettings()),
+                server=section("server", ServerSettings, ServerSettings()),
             )
         except (TypeError, ValueError) as exc:
             if isinstance(exc, ConfigError):
@@ -142,7 +164,11 @@ class AppConfig:
                             ("agent.event_log_cooldown_seconds", self.agent.event_log_cooldown_seconds),
                             ("agent.correlation_window_seconds", self.agent.correlation_window_seconds),
                             ("camera.device_index", self.camera.device_index),
-                            ("storage.minimum_free_mb", self.storage.minimum_free_mb)):
+                            ("camera.warmup_frames", self.camera.warmup_frames),
+                            ("storage.minimum_free_mb", self.storage.minimum_free_mb),
+                            ("storage.retention_days", self.storage.retention_days),
+                            ("storage.max_captures_mb", self.storage.max_captures_mb),
+                            ("server.sync_interval_seconds", self.server.sync_interval_seconds)):
             if type(value) is not int:
                 raise ConfigError(f"{name} must be an integer.")
         if not 1 <= self.agent.poll_interval_seconds <= 3600:
@@ -164,28 +190,51 @@ class AppConfig:
                 raise ConfigError(f"agent.{setting_name} must use 24-hour HH:MM format.") from None
         if self.camera.device_index < 0:
             raise ConfigError("camera.device_index cannot be negative.")
+        if not 0 <= self.camera.warmup_frames <= 30:
+            raise ConfigError("camera.warmup_frames must be between 0 and 30.")
         if not isinstance(self.camera.capture_on, list) or not all(isinstance(x, str) and x.strip() for x in self.camera.capture_on):
             raise ConfigError("camera.capture_on must be a list of event-type names.")
+        if self.storage.mode not in {"local", "external"}:
+            raise ConfigError("storage.mode must be 'local' or 'external'.")
         if self.storage.minimum_free_mb < 0:
             raise ConfigError("storage.minimum_free_mb cannot be negative.")
+        if self.storage.retention_days < 0:
+            raise ConfigError("storage.retention_days cannot be negative (0 disables age pruning).")
+        if self.storage.max_captures_mb < 0:
+            raise ConfigError("storage.max_captures_mb cannot be negative (0 disables size pruning).")
+        if not 5 <= self.server.sync_interval_seconds <= 3600:
+            raise ConfigError("server.sync_interval_seconds must be between 5 and 3600.")
         if not isinstance(self.storage.vault_name, str) or not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._ -]{0,63}", self.storage.vault_name) or self.storage.vault_name in {".", ".."}:
             raise ConfigError("storage.vault_name must be a simple directory name (letters, digits, spaces, dot, dash or underscore).")
         for name, value in (("camera.enabled", self.camera.enabled),
                             ("camera.allow_capture_without_external_storage", self.camera.allow_capture_without_external_storage),
                             ("storage.allow_unverified_mount", self.storage.allow_unverified_mount),
+                            ("storage.hash_chain", self.storage.hash_chain),
                             ("monitors.windows_security", self.monitors.windows_security),
                             ("monitors.windows_usb_storage", self.monitors.windows_usb_storage),
                             ("monitors.linux_auth_log", self.monitors.linux_auth_log),
                             ("monitors.linux_usb_storage", self.monitors.linux_usb_storage),
                             ("monitors.linux_external_mounts", self.monitors.linux_external_mounts),
-                            ("alerts.desktop_notifications", self.alerts.desktop_notifications)):
+                            ("alerts.desktop_notifications", self.alerts.desktop_notifications),
+                            ("server.enabled", self.server.enabled),
+                            ("server.upload_images", self.server.upload_images),
+                            ("server.allow_remote_lock", self.server.allow_remote_lock),
+                            ("server.verify_tls", self.server.verify_tls)):
             if not isinstance(value, bool):
                 raise ConfigError(f"{name} must be true or false.")
-        for name, value in (("storage.mount_path", self.storage.mount_path),
+        for name, value in (("storage.local_path", self.storage.local_path),
+                            ("storage.mount_path", self.storage.mount_path),
                             ("storage.expected_label", self.storage.expected_label),
-                            ("storage.expected_uuid", self.storage.expected_uuid)):
+                            ("storage.expected_uuid", self.storage.expected_uuid),
+                            ("server.url", self.server.url),
+                            ("server.device_id", self.server.device_id),
+                            ("server.device_token", self.server.device_token)):
             if value is not None and not isinstance(value, str):
                 raise ConfigError(f"{name} must be a string or null.")
+        if self.server.url:
+            stripped = self.server.url.strip()
+            if not (stripped.startswith("https://") or stripped.startswith("http://")):
+                raise ConfigError("server.url must start with http:// or https://.")
 
     def to_dict(self) -> dict[str, Any]:
         """Return JSON-serializable config values."""

@@ -5,7 +5,13 @@ from __future__ import annotations
 from datetime import date, datetime, timedelta, timezone
 from typing import Any, Callable, Iterable
 
-RISKY_EVENT_TYPES = frozenset({"LOGIN_FAILED", "EVENT_BURST_SUMMARY"})
+RISKY_EVENT_TYPES = frozenset({
+    "LOGIN_FAILED",
+    "EVENT_BURST_SUMMARY",
+    "REMOTE_LOCK_EXECUTED",
+    "REMOTE_LOCK_DENIED",
+    "REMOTE_LOCK_FAILED",
+})
 
 
 def local_date(timestamp: Any) -> date | None:
