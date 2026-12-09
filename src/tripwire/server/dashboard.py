@@ -96,8 +96,8 @@ DASHBOARD_HTML = """<!DOCTYPE html>
   <div class="brand"><span class="brand-dot"></span> TripWire OS Fleet Console</div>
   <div id="header-user" class="hidden" style="display:flex;align-items:center;gap:12px;">
     <span id="whoami" class="muted"></span>
-    <button class="secondary" onclick="refreshAll()">Refresh</button>
-    <button class="secondary" onclick="logout()">Sign out</button>
+    <button class="secondary" data-action="refresh">Refresh</button>
+    <button class="secondary" data-action="logout">Sign out</button>
   </div>
 </header>
 
@@ -106,11 +106,15 @@ DASHBOARD_HTML = """<!DOCTYPE html>
     <h2 id="auth-title">Sign in to TripWire Fleet</h2>
     <p id="auth-subtitle" class="muted" style="margin-top:0;"></p>
     <div id="auth-error" class="error-box hidden"></div>
-    <form id="auth-form" onsubmit="submitAuth(event)">
+    <form id="auth-form">
       <label for="auth-username">Username</label>
       <input id="auth-username" required autocomplete="username" placeholder="admin">
       <label for="auth-password">Password</label>
       <input id="auth-password" type="password" required autocomplete="current-password" placeholder="At least 8 characters">
+      <div id="setup-code-row" class="hidden">
+        <label for="auth-setup-code">Setup code (printed in the server window)</label>
+        <input id="auth-setup-code" autocomplete="off" placeholder="One-time code">
+      </div>
       <button type="submit" style="width:100%;" id="auth-submit">Sign in</button>
     </form>
   </div>
@@ -127,7 +131,7 @@ DASHBOARD_HTML = """<!DOCTYPE html>
   <div class="card">
     <div class="toolbar">
       <h2 style="margin:0;">Enrolled Laptops</h2>
-      <button onclick="openEnrollModal()">+ Enroll Laptop</button>
+      <button data-action="enroll">+ Enroll Laptop</button>
     </div>
     <div style="overflow-x:auto;">
       <table>
@@ -145,9 +149,9 @@ DASHBOARD_HTML = """<!DOCTYPE html>
     <div class="toolbar">
       <h2 style="margin:0;">Security Events &amp; Captures</h2>
       <div class="toolbar-left">
-        <select id="filter-device" onchange="loadEvents()"><option value="">All laptops</option></select>
+        <select id="filter-device"><option value="">All laptops</option></select>
         <label style="display:flex;align-items:center;gap:6px;margin:0;cursor:pointer;">
-          <input type="checkbox" id="filter-risky" onchange="loadEvents()" style="width:auto;margin:0;"> Risky only
+          <input type="checkbox" id="filter-risky" style="width:auto;margin:0;"> Risky only
         </label>
       </div>
     </div>
@@ -187,8 +191,8 @@ DASHBOARD_HTML = """<!DOCTYPE html>
       <input id="enroll-name" placeholder="My Company Laptop">
       <div id="enroll-error" class="error-box hidden"></div>
       <div style="display:flex;gap:8px;justify-content:flex-end;">
-        <button class="secondary" onclick="closeModal('enroll-modal')">Cancel</button>
-        <button onclick="submitEnroll()">Generate Token</button>
+        <button class="secondary" data-action="close" data-modal="enroll-modal">Cancel</button>
+        <button data-action="submit-enroll">Generate Token</button>
       </div>
     </div>
     <div id="enroll-step-2" class="hidden">
@@ -196,8 +200,8 @@ DASHBOARD_HTML = """<!DOCTYPE html>
       <label>Run this command on the laptop to connect it:</label>
       <pre id="enroll-cli" class="code"></pre>
       <div style="display:flex;gap:8px;justify-content:flex-end;">
-        <button class="secondary" onclick="copyEnrollCli()">Copy Command</button>
-        <button onclick="closeModal('enroll-modal'); refreshAll();">Done</button>
+        <button class="secondary" data-action="copy-cli">Copy Command</button>
+        <button data-action="enroll-done">Done</button>
       </div>
     </div>
   </div>
@@ -209,14 +213,14 @@ DASHBOARD_HTML = """<!DOCTYPE html>
     <h2 style="color:#fca5a5;">Remote Lock Laptop</h2>
     <p class="muted">You are about to remotely lock <strong id="lock-device-name" style="color:var(--text);"></strong>. Confirm with your admin password.</p>
     <div id="lock-error" class="error-box hidden"></div>
-    <form onsubmit="submitRemoteLock(event)">
+    <form id="lock-form">
       <input type="hidden" id="lock-device-id">
       <label for="lock-reason">Reason (recorded in audit log)</label>
       <input id="lock-reason" placeholder="Suspected unauthorized access">
       <label for="lock-password">Admin Password</label>
       <input id="lock-password" type="password" required placeholder="Enter your password to confirm">
       <div style="display:flex;gap:8px;justify-content:flex-end;">
-        <button type="button" class="secondary" onclick="closeModal('lock-modal')">Cancel</button>
+        <button type="button" class="secondary" data-action="close" data-modal="lock-modal">Cancel</button>
         <button type="submit" class="danger">Lock Laptop Now</button>
       </div>
     </form>
@@ -224,18 +228,22 @@ DASHBOARD_HTML = """<!DOCTYPE html>
 </div>
 
 <!-- Photo Viewer Modal -->
-<div id="photo-modal" class="modal-backdrop" onclick="if(event.target===this) closeModal('photo-modal')">
+<div id="photo-modal" class="modal-backdrop">
   <div class="modal" style="max-width:760px;">
     <img id="photo-img" src="" alt="Captured evidence">
     <div style="display:flex;justify-content:space-between;align-items:center;">
       <span id="photo-caption" class="muted"></span>
-      <button class="secondary" onclick="closeModal('photo-modal')">Close</button>
+      <button class="secondary" data-action="close" data-modal="photo-modal">Close</button>
     </div>
   </div>
 </div>
 
-<script>
-let authMode = 'login';
+<script src="/app.js"></script>
+</body>
+</html>
+"""
+
+DASHBOARD_JS = r"""let authMode = 'login';
 let devicesCache = [];
 
 function esc(s) {
@@ -276,6 +284,7 @@ async function checkSession() {
       ? 'First-time setup: create the administrator account for this server.'
       : 'Enter your administrator credentials to view laptop status and evidence.';
     document.getElementById('auth-submit').textContent = me.needs_setup ? 'Create Admin Account' : 'Sign in';
+    document.getElementById('setup-code-row').classList.toggle('hidden', !me.needs_setup);
   }
 }
 
@@ -287,7 +296,7 @@ async function submitAuth(e) {
   const password = document.getElementById('auth-password').value;
   try {
     await api(authMode === 'setup' ? '/api/auth/setup' : '/api/auth/login', {
-      method: 'POST', body: JSON.stringify({ username, password }),
+      method: 'POST', body: JSON.stringify({ username, password, setup_code: document.getElementById('auth-setup-code').value.trim() }),
     });
     document.getElementById('auth-password').value = '';
     await checkSession();
@@ -334,8 +343,8 @@ async function loadDevices() {
       <td>${esc(fmtTime(d.last_seen_at))}</td>
       <td><span class="badge ${d.allow_remote_lock ? 'online' : ''}">${d.allow_remote_lock ? 'Enabled' : 'Disabled'}</span></td>
       <td class="row-actions">
-        <button class="danger" onclick="openLockModal('${esc(d.device_id)}', '${esc(d.name)}')">Remote Lock</button>
-        <button class="secondary" onclick="deleteDevice('${esc(d.device_id)}', '${esc(d.name)}')">Remove</button>
+        <button class="danger" data-action="lock" data-id="${esc(d.device_id)}" data-name="${esc(d.name)}">Remote Lock</button>
+        <button class="secondary" data-action="delete" data-id="${esc(d.device_id)}" data-name="${esc(d.name)}">Remove</button>
       </td>
     </tr>
   `).join('');
@@ -361,7 +370,7 @@ async function loadEvents() {
       <td><span class="badge ${(e.event_type.includes('FAILED') || e.event_type.includes('USB') || e.event_type.includes('LOCK')) ? 'risk' : ''}">${esc(e.event_type)}</span></td>
       <td>${esc(e.username || '-')}</td>
       <td>${(e.risk_flags || []).map(f => `<span class="badge risk">${esc(f)}</span>`).join(' ') || '<span class="muted">-</span>'}</td>
-      <td>${e.image_url ? `<img class="thumb" src="${esc(e.image_url)}" onclick="openPhoto('${esc(e.image_url)}', '${esc(e.device_name + ' · ' + e.event_type + ' · ' + fmtTime(e.timestamp))}')" alt="capture">` : '<span class="muted">-</span>'}</td>
+      <td>${e.image_url ? `<img class="thumb" src="${esc(e.image_url)}" data-action="photo" data-url="${esc(e.image_url)}" data-caption="${esc(e.device_name + ' · ' + e.event_type + ' · ' + fmtTime(e.timestamp))}" alt="capture">` : '<span class="muted">-</span>'}</td>
     </tr>
   `).join('');
 }
@@ -456,11 +465,35 @@ function openPhoto(url, caption) {
   document.getElementById('photo-modal').classList.add('open');
 }
 
+// All clicks go through data-action attributes, so no script runs from page markup
+// (the Content-Security-Policy forbids inline scripts).
+document.addEventListener('click', (ev) => {
+  const el = ev.target.closest('[data-action]');
+  if (!el) {
+    if (ev.target.id === 'photo-modal') closeModal('photo-modal');
+    return;
+  }
+  const d = el.dataset;
+  switch (d.action) {
+    case 'refresh': refreshAll(); break;
+    case 'logout': logout(); break;
+    case 'enroll': openEnrollModal(); break;
+    case 'submit-enroll': submitEnroll(); break;
+    case 'copy-cli': copyEnrollCli(); break;
+    case 'enroll-done': closeModal('enroll-modal'); refreshAll(); break;
+    case 'close': closeModal(d.modal); break;
+    case 'lock': openLockModal(d.id, d.name); break;
+    case 'delete': deleteDevice(d.id, d.name); break;
+    case 'photo': openPhoto(d.url, d.caption); break;
+  }
+});
+document.getElementById('auth-form').addEventListener('submit', submitAuth);
+document.getElementById('lock-form').addEventListener('submit', submitRemoteLock);
+document.getElementById('filter-device').addEventListener('change', loadEvents);
+document.getElementById('filter-risky').addEventListener('change', loadEvents);
+
 checkSession();
 setInterval(() => {
   if (!document.getElementById('app-view').classList.contains('hidden')) refreshAll();
 }, 15000);
-</script>
-</body>
-</html>
 """

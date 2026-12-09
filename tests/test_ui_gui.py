@@ -343,5 +343,61 @@ class DesktopAppWindowTests(unittest.TestCase):
         self.assertEqual(viewer.position.cget("text"), "Photo 2 of 3")
         viewer.destroy()
 
+    def test_protection_checklist_shows_score_and_fix_buttons(self) -> None:
+        profile = HostProtectionProfile(
+            os_name="Windows", os_release="10", architecture="AMD64", administrator=True, bitlocker_supported=True,
+            bitlocker_state="FullyEncrypted", bitlocker_protection="On", bitlocker_protectors=["Tpm", "RecoveryPassword"],
+            tpm_present=True, tpm_ready=True, lockout_threshold=0, idle_lock_seconds=0, screen_saver_lock_seconds=0,
+            accounts_without_password=[], secure_boot=False, kernel_dma_protection=True,
+        )
+        # Let any check that is already running finish, then hold off new ones,
+        # so the real result cannot replace this test's profile.
+        deadline = time.monotonic() + 30
+        while self.app._protection_busy and time.monotonic() < deadline:
+            self.pump(timeout=0.1)
+        with mock.patch.object(self.app, "_refresh_protection"):
+            self.app._show_page("protection")
+            self.pump(timeout=0.2)
+        self.app._render_checklist(profile)
+        self.pump(timeout=0.2)
+        self.assertIn("/100", self.app.protection_score_var.get())
+        labels = [button.cget("text") for button in self._mapped_buttons(self.app.checklist_frame)]
+        self.assertIn("Firmware guide", labels)  # guidance is offered on every system
+        if os.name == "nt":
+            self.assertIn("Add startup PIN...", labels)
+            self.assertIn("Turn on lockout", labels)
+        else:
+            self.assertNotIn("Add startup PIN...", labels)
+
+    def test_changes_section_and_uninstall_keeps_evidence(self) -> None:
+        from tripwire.ui import undo
+
+        self.app._show_page("settings")
+        self.pump(timeout=0.2)
+        self.assertTrue(self.app.changes_var.get())
+        self.app.state_dir.mkdir(parents=True, exist_ok=True)
+        marker = self.app.state_dir / "keep-me.txt"
+        marker.write_text("evidence", encoding="utf-8")
+        with mock.patch.object(undo.messagebox, "showinfo") as info, \
+                mock.patch.object(self.app, "quit_after_uninstall") as quit_app, \
+                mock.patch("tripwire.core.autostart.uninstall_autostart", return_value=(True, "Removed")), \
+                mock.patch.object(undo, "run_elevated_script_and_wait", return_value=0):
+            dialog = undo.UndoDialog(self.app, uninstall=True)
+            plan = dialog.plan_text.get("1.0", "end")
+            self.assertIn("Keep: your settings and evidence", plan)
+            dialog._start()
+            self.pump(lambda: quit_app.called, timeout=5)
+        quit_app.assert_called_once()
+        info.assert_called_once()
+        self.assertTrue(marker.exists())
+
+    def test_undo_dialog_cancel_changes_nothing(self) -> None:
+        from tripwire.ui import undo
+
+        dialog = undo.UndoDialog(self.app, uninstall=False)
+        self.pump(timeout=0.1)
+        dialog._close()
+        self.assertFalse(dialog.win.winfo_exists())
+
 if __name__ == "__main__":
     unittest.main()

@@ -97,7 +97,8 @@ Or run directly from a checkout with `PYTHONPATH=src python -m tripwire ...` (Po
 TripWire OS defaults to **Local Vault mode** (`storage.mode: "local"`), storing captured photos and tamper-evident hash-chained logs directly in your per-user local state folder (`%LOCALAPPDATA%\TripWire\TripWire_Vault\` on Windows or `~/.local/state/tripwire/TripWire_Vault/` on Linux/macOS), so no permanently plugged-in USB drive is required. USB monitoring remains active to detect unauthorized USB drives inserted into the laptop.
 
 - **Retention & quotas:** `storage.retention_days` (default `30`) and `storage.max_captures_mb` (default `500`) automatically prune old captures.
-- **Tamper-evident logs:** `storage.hash_chain` (default `true`) chains every record in `logs/events.jsonl` with SHA-256 (`prev_hash` / `record_hash`). Run `tripwire vault verify` or click **Verify Log Integrity** in the app to check for tampering.
+- **Tamper-evident logs:** `storage.hash_chain` (default `true`) chains every record in `logs/events.jsonl` (`prev_hash` / `record_hash`) and signs new records with HMAC-SHA256 using a secret key kept in the state folder, not on the vault. A copy of the newest record's hash is also kept there, so records cut off the end are detected too. Run `tripwire vault verify` or click **Verify Log Integrity** in the app to check for tampering.
+- **Encrypted USB vault:** on Windows Pro, **Storage > Encrypt the vault drive...** protects the USB vault with BitLocker To Go and a password; this PC unlocks it automatically.
 - **Optional External USB Vault:** Set `storage.mode: "external"` and `storage.mount_path` to a mounted external volume root (for example `E:\` or `/media/alex/SECURE_USB`) if you prefer external-only evidence storage. On Windows, external writes verify the opened handle's volume serial before writing payload bytes.
 
 ```text
@@ -113,14 +114,15 @@ TripWire OS defaults to **Local Vault mode** (`storage.mode: "local"`), storing 
 Run a zero-dependency self-hosted server (`SQLite` + built-in Web Dashboard) to monitor multiple company or personal laptops, review synced events and captured photos, and issue password-confirmed **Remote Lock** commands:
 
 ```bash
-# 1. Start the Fleet Server (open http://127.0.0.1:8787 in a browser to create an admin account & enroll laptops)
-tripwire server start --host 0.0.0.0 --port 8787
+# 1. Start the Fleet Server. It prints a one-time setup code; type it on the page to create the admin account.
+#    On a network address it needs HTTPS: give it a certificate, or run it behind an HTTPS proxy with --secure-cookies.
+tripwire server start --host 0.0.0.0 --port 8787 --tls-cert fullchain.pem --tls-key privkey.pem
 
 # 2. On each laptop, connect using the one-time token from the Fleet Console
 tripwire server connect --url "https://tripwire.example.com" --device-id "dev-..." --token "tw_..." --allow-remote-lock
 ```
 
-Remote lock is **opt-in per laptop** (`server.allow_remote_lock: false` by default) and requires the administrator to re-enter their password in the Fleet Console before queueing a `LOCK_WORKSTATION` command. Every remote lock attempt (`REMOTE_LOCK_EXECUTED` / `REMOTE_LOCK_DENIED`) is logged locally and on the server.
+Wrong passwords are throttled, the dashboard sends a strict Content Security Policy and refuses cross-site requests, and laptops refuse to send their token over plain HTTP to another computer. Remote lock is **opt-in per laptop** (`server.allow_remote_lock: false` by default) and requires the administrator to re-enter their password in the Fleet Console before queueing a `LOCK_WORKSTATION` command. Each lock runs once and expires if the laptop does not collect it within an hour. Every remote lock attempt (`REMOTE_LOCK_EXECUTED` / `REMOTE_LOCK_DENIED`) is logged locally and on the server.
 
 ## Agent and CLI commands
 
@@ -139,6 +141,9 @@ tripwire server start                  # run the self-hosted Fleet Server & Web 
 tripwire server connect --url ... --device-id ... --token ... [--allow-remote-lock]
 tripwire server disconnect             # disable Fleet Server sync
 tripwire protection-check              # read-only OS/device encryption and boot-protection report
+tripwire changes                       # list every Windows setting TripWire changed
+tripwire restore [--turn-off-bitlocker] [--decrypt-vault] [--dry-run]  # put them all back
+tripwire uninstall [--delete-data]     # undo everything and stop TripWire starting (evidence kept by default)
 tripwire test-event LOGIN_FAILED --dry-run
 tripwire update                        # check GitHub Releases and SHA-256 checksums
 tripwire update --apply                # download, verify SHA-256, and install the latest release
@@ -166,6 +171,18 @@ Starting from `v1.0.0`, users can update directly from GitHub via the **Updates*
 The BitLocker helper (`src/tripwire/scripts/enable-bitlocker.ps1`) is **Windows-only** and refuses unsupported Home editions, missing/unready TPM, an already encrypted system volume, or a recovery-key path on the system drive. It requires two typed confirmations, writes and verifies the recovery password on a separate non-system volume **before** asking BitLocker to begin encryption, and displays the recovery password in its dedicated PowerShell window.
 
 The helper never clears TPM, changes firmware settings, disables boot paths, or silently enables encryption. On Windows Home, Linux, and macOS, TripWire explains why BitLocker is not applicable and provides clean OS-appropriate guidance (Device Encryption, LUKS/dm-crypt, FileVault, and manual UEFI/BIOS password and Secure Boot practices).
+
+### Protection checklist, startup PIN and lockout
+
+The Protection page scores the laptop out of 100 against what matters if it is stolen: disk encryption, a BitLocker **startup PIN**, wrong password **lockout**, **idle lock**, accounts without a password, Secure Boot and Kernel DMA Protection. Where TripWire can help safely it offers a fix button; firmware items get step-by-step guidance only.
+
+The PIN helper (`set-bitlocker-pin.ps1`) only runs when BitLocker is fully on with a recovery key, asks you to type the first 6 digits of that key, refuses tablets (no keyboard at the PIN screen), accepts digits only, and never removes the recovery key.
+
+## Undo, uninstall and safety
+
+Every Windows change is recorded in `C:\ProgramData\TripWire\system-changes.json` before it is made. **Settings > Undo changes...** (or `tripwire restore`) puts each setting back, skipping any that someone changed afterwards. **Remove TripWire from this computer...** (or `tripwire uninstall`) does the same, removes the startup PIN so Windows no longer asks for it, and removes the sign-in task and shortcut. Disk encryption stays on and evidence is kept unless you choose otherwise. Even without the app, double-click `C:\ProgramData\TripWire\TripWire-Restore.cmd`.
+
+See [docs/SAFETY.md](docs/SAFETY.md) for what TripWire can and cannot change, how recovery keys are protected, and what happens when you uninstall.
 
 ## Configuration and scaling
 

@@ -6,6 +6,9 @@ param(
 )
 
 $ErrorActionPreference = 'Stop'
+# Every change is recorded in the TripWire change journal, so Settings > Undo
+# changes can turn BitLocker off again later (only when you ask it to).
+. (Join-Path $PSScriptRoot 'TripWire-Journal.ps1')
 
 function Stop-Safely {
     param([string]$Message)
@@ -102,6 +105,16 @@ try {
     Stop-Safely "Recovery-key destination is not writable: $($_.Exception.Message)"
 }
 
+# A laptop that runs out of battery mid-way is safe (BitLocker carries on at the
+# next start), but starting on mains power avoids that pause altogether.
+try {
+    $battery = @(Get-CimInstance -ClassName Win32_Battery -ErrorAction Stop)
+    # BatteryStatus 1 means the battery is discharging, so the charger is not connected.
+    if (@($battery | Where-Object { $_.BatteryStatus -eq 1 }).Count -gt 0) {
+        Stop-Safely 'Plug the laptop into its charger first, then run this again. No changes were made.'
+    }
+} catch { }
+
 $secureBoot = 'unknown'
 try { $secureBoot = [string](Confirm-SecureBootUEFI -ErrorAction Stop) } catch { }
 Write-Host "`nPre-flight passed: edition=$editionId; TPM present/ready=$($tpm.TpmPresent)/$($tpm.TpmReady); system drive=$systemDrive; Secure Boot=$secureBoot."
@@ -192,15 +205,34 @@ try {
 Write-Host "`nBITLOCKER RECOVERY PASSWORD (saved to $fullKeyPath):" -ForegroundColor Yellow
 Write-Host $recoveryPassword -ForegroundColor Yellow
 Write-Host 'Copy it to a second secure location before continuing.' -ForegroundColor Yellow
+# Make sure a person has actually seen the key before the drive is encrypted.
+$firstGroup = $recoveryPassword.Split('-')[0]
+$matched = $false
+for ($try = 1; $try -le 3 -and -not $matched; $try++) {
+    $typed = Read-Host 'Type the first 6 digits of the recovery key shown above to continue'
+    $matched = ($typed.Trim() -eq $firstGroup)
+    if (-not $matched) { Write-Host 'Those digits do not match. Look at the key again.' -ForegroundColor Yellow }
+}
+if (-not $matched) {
+    try { Remove-BitLockerKeyProtector -MountPoint $systemDrive -KeyProtectorId $recoveryProtectorId -ErrorAction Stop | Out-Null } catch { }
+    Stop-Safely "The digits did not match the recovery key. Encryption was not started and the unused key was removed. You can delete $fullKeyPath."
+}
+
+$journalId = Add-TripWireJournalEntry -Kind 'bitlocker_os' -Description "BitLocker encryption of the Windows drive ($systemDrive)" -Data @{ mount = $systemDrive }
 
 try {
     # A recovery-password protector is already present and saved. The TPM protector
     # gates normal boot; no TPM clear, firmware change, or hardware-test bypass occurs.
     Enable-BitLocker -MountPoint $systemDrive -EncryptionMethod XtsAes256 -TpmProtector -ErrorAction Stop | Out-Null
+    Set-TripWireJournalEntryStatus -Id $journalId -Status 'active'
     $after = Get-BitLockerVolume -MountPoint $systemDrive -ErrorAction Stop
     Write-Host "`nBitLocker enablement requested. Volume state=$($after.VolumeStatus); protection=$($after.ProtectionStatus); encryption=$($after.EncryptionPercentage)%" -ForegroundColor Green
     Write-Host 'Keep the device powered and verify completion and recovery-key access in Windows before changing firmware boot settings.'
 } catch {
+    $state = $null
+    try { $state = [string](Get-BitLockerVolume -MountPoint $systemDrive).VolumeStatus } catch { }
+    if ($state -eq 'FullyDecrypted') { Set-TripWireJournalEntryStatus -Id $journalId -Status 'not_applied' -Note $_.Exception.Message }
+    else { Set-TripWireJournalEntryStatus -Id $journalId -Status 'active' -Note $_.Exception.Message }
     Write-Host "`nEncryption did not start or could not be verified: $($_.Exception.Message)" -ForegroundColor Red
     Write-Host "The recovery protector/key file remain at: $fullKeyPath" -ForegroundColor Yellow
     Read-Host 'Press Enter to close this window' | Out-Null

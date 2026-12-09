@@ -70,9 +70,25 @@ Do this with the previous release installed, so there is something to update to.
 - [ ] Starting from a versioned file name (for example `TripWireOS-v1.4.0-windows-x64.exe`), the folder now holds only the new version's file (for example `TripWireOS-v1.5.0-windows-x64.exe`). `(Get-ScheduledTask TripWireAgent).Actions[0].Execute` points at the new file, and the Start menu shortcut opens the new version.
 - [ ] Rename the exe to something of your own (for example `TripWire.exe`), update again, and check that the name is kept.
 
-## 7. Clean up
+## 7. Protection, PIN and undo
+
+Use a test laptop with Windows Pro and BitLocker already fully on, and have its 48-digit recovery key at hand.
+
+- [ ] Open **Protection**. Expected: the checklist shows a score out of 100 and each line says OK, Improve or Fix in plain words. Without administrator rights, Disk encryption still shows its real state.
+- [ ] Click **Turn on lockout**, approve the prompt and type LOCKOUT. Expected: `net accounts` shows a lockout threshold of 10, and after **Refresh checks** the line shows OK.
+- [ ] Click **Lock after 5 minutes** and type IDLE LOCK. Expected: after a restart, the screen locks after 5 idle minutes.
+- [ ] Click **Add startup PIN...**, choose to save a key copy to a USB drive, type the first 6 digits of the recovery key, choose a 6 digit PIN and type ADD PIN. Expected: `manage-bde -protectors -get C:` lists **TPM And PIN** and **Numerical Password**. Restart: Windows asks for the PIN before it starts. Press Esc once to check the recovery key screen appears, then restart and use the PIN.
+- [ ] Type a wrong first 6 digits. Expected: it stops and says nothing was changed.
+- [ ] On **Storage**, with the USB vault set up, click **Encrypt the vault drive...**, save its recovery key to another drive, choose a password and type ENCRYPT. Expected: File Explorer shows a lock on the drive, it opens by itself on this PC, and new events are still saved.
+- [ ] On **Settings**, the **Changes TripWire made to this computer** list shows each change as In place.
+- [ ] Click **Undo changes...** and leave both encryption boxes unticked. Expected: the lockout, idle lock and PIN are put back; `manage-bde -protectors -get C:` lists **TPM** and **Numerical Password** (no PIN); the next restart asks for nothing; BitLocker is still on.
+- [ ] Change the lockout threshold yourself (`net accounts /lockoutthreshold:3`), turn on lockout in TripWire, set it to 3 again yourself, then Undo. Expected: the lockout line says **Left as it is** and the threshold stays 3.
+- [ ] Delete the app file, then double-click `C:\ProgramData\TripWire\TripWire-Restore.cmd`. Expected: it asks for permission, lists anything still in place, and undoes it after you type YES.
+
+## 8. Clean up
 
 - [ ] Click **Remove auto-start...** and confirm. Expected: `Get-ScheduledTask TripWireAgent` no longer finds the task.
 - [ ] Close the app while an agent it started is running and choose to stop it. Expected: the window closes within a few seconds and no TripWire process is left in Task Manager.
+- [ ] Reinstall the task, then click **Settings > Remove TripWire from this computer...** with the delete box unticked. Expected: the task and Start menu shortcut are gone, no PIN is asked for at the next start, and `%LOCALAPPDATA%\TripWire` and `%APPDATA%\TripWire` are still there.
 
 If anything fails, note the step number, what you saw, and attach `%LOCALAPPDATA%\TripWire\agent.log` and `agent-console.log` to the issue.

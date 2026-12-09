@@ -140,7 +140,10 @@ class FleetServerEndToEndTests(unittest.TestCase):
         self.assertEqual(code, 200)
         self.assertTrue(me["needs_setup"])
 
-        code, created = self._req("POST", "/api/auth/setup", {"username": "admin", "password": "SuperSecretPassword123"})
+        code, refused = self._req("POST", "/api/auth/setup", {"username": "admin", "password": "SuperSecretPassword123"})
+        self.assertEqual(code, 403)  # the one-time setup code is required
+        code, created = self._req("POST", "/api/auth/setup", {"username": "admin", "password": "SuperSecretPassword123",
+                                                              "setup_code": self.server.setup_code})
         self.assertEqual(code, 201)
         self.assertEqual(created["user"]["username"], "admin")
 

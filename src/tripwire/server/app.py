@@ -3,8 +3,14 @@
 from __future__ import annotations
 
 import base64
+import hmac
+import ipaddress
 import json
 import logging
+import secrets
+import ssl
+import threading
+import time
 import urllib.parse
 from http import HTTPStatus
 from http.cookies import SimpleCookie
@@ -12,26 +18,117 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Any
 
-from .dashboard import DASHBOARD_HTML
+from .dashboard import DASHBOARD_HTML, DASHBOARD_JS
 from .db import FleetDatabase
 
 SESSION_COOKIE = "tripwire_session"
 MAX_BODY_BYTES = 12 * 1024 * 1024  # 12 MB (allows batched events + JPEG images)
 
 
+CONTENT_SECURITY_POLICY = (
+    "default-src 'none'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self'; "
+    "connect-src 'self'; form-action 'self'; frame-ancestors 'none'; base-uri 'none'"
+)
+
+
+class AttemptThrottle:
+    """Slows down password guessing: too many failures in a window means HTTP 429.
+
+    Counted per (client address, account) and per client address, so one
+    attacker cannot lock out the real admin from another address.
+    """
+
+    def __init__(self, *, per_key: int = 5, per_client: int = 20, window_seconds: float = 900.0,
+                 clock=time.monotonic) -> None:
+        self.per_key = per_key
+        self.per_client = per_client
+        self.window = window_seconds
+        self._clock = clock
+        self._failures: dict[str, list[float]] = {}
+        self._lock = threading.Lock()
+
+    def _recent(self, key: str, now: float) -> list[float]:
+        items = [stamp for stamp in self._failures.get(key, []) if now - stamp < self.window]
+        if items:
+            self._failures[key] = items
+        else:
+            self._failures.pop(key, None)
+        return items
+
+    def retry_after(self, client: str, account: str) -> int:
+        """Seconds to wait, or 0 when another attempt is allowed."""
+        now = self._clock()
+        with self._lock:
+            keyed = self._recent(f"{client}|{account}", now)
+            general = self._recent(client, now)
+            blocked = [items for items, limit in ((keyed, self.per_key), (general, self.per_client)) if len(items) >= limit]
+            if not blocked:
+                return 0
+            oldest = min(items[-limit] for items, limit in ((keyed, self.per_key), (general, self.per_client))
+                         if len(items) >= limit)
+            return max(1, int(self.window - (now - oldest)) + 1)
+
+    def failure(self, client: str, account: str) -> None:
+        now = self._clock()
+        with self._lock:
+            for key in (f"{client}|{account}", client):
+                self._failures.setdefault(key, []).append(now)
+
+    def success(self, client: str, account: str) -> None:
+        with self._lock:
+            self._failures.pop(f"{client}|{account}", None)
+
+
 class FleetServer(ThreadingHTTPServer):
     """ThreadingHTTPServer holding the shared FleetDatabase instance."""
 
     allow_reuse_address = True
+    daemon_threads = True
 
-    def __init__(self, server_address: tuple[str, int], db: FleetDatabase, *, secure_cookies: bool = False) -> None:
+    def __init__(self, server_address: tuple[str, int], db: FleetDatabase, *, secure_cookies: bool = False,
+                 ssl_context: ssl.SSLContext | None = None, setup_code: str | None = None) -> None:
         self.db = db
-        self.secure_cookies = secure_cookies
+        self.secure_cookies = secure_cookies or ssl_context is not None
+        self.throttle = AttemptThrottle()
+        # Until an admin exists, creating one needs this one-time code, which is
+        # only shown in the server's own window. Otherwise whoever reached the
+        # page first could make themselves admin.
+        self.setup_code: str | None = None
+        if not db.has_users():
+            self.setup_code = setup_code or secrets.token_urlsafe(9)
         super().__init__(server_address, _FleetRequestHandler)
+        if ssl_context is not None:
+            # The handshake runs in each connection's own thread (with its
+            # timeout), so one slow client cannot hold up everyone else.
+            self.socket = ssl_context.wrap_socket(self.socket, server_side=True, do_handshake_on_connect=False)
 
 
 class _FleetRequestHandler(BaseHTTPRequestHandler):
     server: FleetServer  # type: ignore[assignment]
+    # A client that opens a connection and then sends nothing is dropped.
+    timeout = 30
+
+    def _client(self) -> str:
+        return self.client_address[0] if self.client_address else "unknown"
+
+    def _throttled(self, account: str) -> bool:
+        wait = self.server.throttle.retry_after(self._client(), account.casefold())
+        if wait:
+            self._send_json(HTTPStatus.TOO_MANY_REQUESTS,
+                            {"error": f"Too many wrong attempts. Try again in {max(1, wait // 60)} minute(s)."},
+                            extra_headers={"Retry-After": str(wait)})
+            return True
+        return False
+
+    def _same_origin(self) -> bool:
+        """Refuse browser requests sent from another web site (cross-site request forgery)."""
+        if (self.headers.get("Sec-Fetch-Site") or "").lower() in {"cross-site", "same-site"}:
+            return False
+        origin = self.headers.get("Origin")
+        if not origin or origin == "null":
+            return origin != "null"
+        host = self.headers.get("Host", "")
+        return urllib.parse.urlparse(origin).netloc.lower() == host.lower()
 
     def log_message(self, format: str, *args: Any) -> None:  # noqa: A002
         logging.getLogger("tripwire.server").info("%s - %s", self.address_string(), format % args)
@@ -41,22 +138,28 @@ class _FleetRequestHandler(BaseHTTPRequestHandler):
         self.send_header("X-Frame-Options", "DENY")
         self.send_header("Referrer-Policy", "no-referrer")
         self.send_header("Cache-Control", "no-store")
+        self.send_header("Content-Security-Policy", CONTENT_SECURITY_POLICY)
+        if self.server.secure_cookies:
+            self.send_header("Strict-Transport-Security", "max-age=31536000")
 
-    def _send_json(self, status: int, payload: dict[str, Any], *, set_cookie: str | None = None) -> None:
+    def _send_json(self, status: int, payload: dict[str, Any], *, set_cookie: str | None = None,
+                   extra_headers: dict[str, str] | None = None) -> None:
         body = json.dumps(payload, ensure_ascii=False, default=str).encode("utf-8")
         self.send_response(status)
         self.send_header("Content-Type", "application/json; charset=utf-8")
         self.send_header("Content-Length", str(len(body)))
         if set_cookie is not None:
             self.send_header("Set-Cookie", set_cookie)
+        for name, value in (extra_headers or {}).items():
+            self.send_header(name, value)
         self._send_security_headers()
         self.end_headers()
         self.wfile.write(body)
 
-    def _send_html(self, html: str) -> None:
+    def _send_html(self, html: str, content_type: str = "text/html; charset=utf-8") -> None:
         body = html.encode("utf-8")
         self.send_response(HTTPStatus.OK)
-        self.send_header("Content-Type", "text/html; charset=utf-8")
+        self.send_header("Content-Type", content_type)
         self.send_header("Content-Length", str(len(body)))
         self._send_security_headers()
         self.end_headers()
@@ -125,6 +228,10 @@ class _FleetRequestHandler(BaseHTTPRequestHandler):
 
         if path in {"/", "/index.html"}:
             self._send_html(DASHBOARD_HTML)
+            return
+
+        if path == "/app.js":
+            self._send_html(DASHBOARD_JS, "text/javascript; charset=utf-8")
             return
 
         if path == "/api/health":
@@ -204,25 +311,45 @@ class _FleetRequestHandler(BaseHTTPRequestHandler):
             self._send_json(HTTPStatus.BAD_REQUEST, {"error": str(exc)})
             return
 
+        # Every cookie-authenticated request must come from the dashboard itself.
+        if not path.startswith("/api/agent/") and not self._same_origin():
+            self._send_json(HTTPStatus.FORBIDDEN, {"error": "Request refused: it did not come from this dashboard."})
+            return
+
         # ---- Auth ----
         if path == "/api/auth/setup":
             if self.server.db.has_users():
                 self._send_json(HTTPStatus.CONFLICT, {"error": "Admin account already exists. Please sign in."})
+                return
+            if self._throttled("setup"):
+                return
+            expected = self.server.setup_code or ""
+            given = str(body.get("setup_code", ""))
+            if not expected or not hmac.compare_digest(given.encode("utf-8"), expected.encode("utf-8")):
+                self.server.throttle.failure(self._client(), "setup")
+                self._send_json(HTTPStatus.FORBIDDEN,
+                                {"error": "Wrong setup code. It is printed in the window where the server was started."})
                 return
             try:
                 user = self.server.db.create_user(str(body.get("username", "")), str(body.get("password", "")))
             except ValueError as exc:
                 self._send_json(HTTPStatus.BAD_REQUEST, {"error": str(exc)})
                 return
+            self.server.setup_code = None
             token = self.server.db.create_session(user["id"])
             self._send_json(HTTPStatus.CREATED, {"user": user}, set_cookie=self._session_cookie_header(token))
             return
 
         if path == "/api/auth/login":
-            user = self.server.db.authenticate_user(str(body.get("username", "")), str(body.get("password", "")))
+            username = str(body.get("username", ""))
+            if self._throttled(username):
+                return
+            user = self.server.db.authenticate_user(username, str(body.get("password", "")))
             if not user:
+                self.server.throttle.failure(self._client(), username.casefold())
                 self._send_json(HTTPStatus.UNAUTHORIZED, {"error": "Invalid username or password."})
                 return
+            self.server.throttle.success(self._client(), username.casefold())
             token = self.server.db.create_session(user["id"])
             self._send_json(HTTPStatus.OK, {"user": user}, set_cookie=self._session_cookie_header(token))
             return
@@ -254,7 +381,10 @@ class _FleetRequestHandler(BaseHTTPRequestHandler):
                 self._send_json(HTTPStatus.NOT_FOUND, {"error": "Device not found."})
                 return
             password = str(body.get("password", ""))
+            if self._throttled("lock:" + user["username"]):
+                return
             if not self.server.db.verify_user_password(user["id"], password):
+                self.server.throttle.failure(self._client(), ("lock:" + user["username"]).casefold())
                 self._send_json(HTTPStatus.FORBIDDEN, {"error": "Incorrect password. Remote lock was not issued."})
                 return
             cmd = self.server.db.queue_command(
@@ -336,6 +466,9 @@ class _FleetRequestHandler(BaseHTTPRequestHandler):
         parsed = urllib.parse.urlparse(self.path)
         path = parsed.path
         if path.startswith("/api/devices/"):
+            if not self._same_origin():
+                self._send_json(HTTPStatus.FORBIDDEN, {"error": "Request refused: it did not come from this dashboard."})
+                return
             if not self._require_admin():
                 return
             device_id = urllib.parse.unquote(path[len("/api/devices/"):])
@@ -348,16 +481,40 @@ class _FleetRequestHandler(BaseHTTPRequestHandler):
         self._send_json(HTTPStatus.NOT_FOUND, {"error": "Not found."})
 
 
+def _is_loopback(host: str) -> bool:
+    if host in {"localhost", ""}:
+        return host == "localhost"
+    try:
+        return ipaddress.ip_address(host).is_loopback
+    except ValueError:
+        return False
+
+
+def build_ssl_context(cert_file: str | Path, key_file: str | Path) -> ssl.SSLContext:
+    context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+    context.minimum_version = ssl.TLSVersion.TLSv1_2
+    context.load_cert_chain(str(cert_file), str(key_file))
+    return context
+
+
 def create_fleet_server(
     host: str = "127.0.0.1",
     port: int = 8787,
     data_dir: str | Path = "tripwire-server-data",
     *,
     secure_cookies: bool = False,
+    tls_cert: str | Path | None = None,
+    tls_key: str | Path | None = None,
+    setup_code: str | None = None,
 ) -> FleetServer:
     """Create a configured FleetServer without blocking (useful for tests & embedding)."""
+    context = None
+    if tls_cert or tls_key:
+        if not (tls_cert and tls_key):
+            raise ValueError("Give both --tls-cert and --tls-key.")
+        context = build_ssl_context(tls_cert, tls_key)
     db = FleetDatabase(data_dir)
-    return FleetServer((host, port), db, secure_cookies=secure_cookies)
+    return FleetServer((host, port), db, secure_cookies=secure_cookies, ssl_context=context, setup_code=setup_code)
 
 
 def run_fleet_server(
@@ -366,13 +523,26 @@ def run_fleet_server(
     data_dir: str | Path = "tripwire-server-data",
     *,
     secure_cookies: bool = False,
+    tls_cert: str | Path | None = None,
+    tls_key: str | Path | None = None,
+    allow_insecure_http: bool = False,
 ) -> None:
     """Run the TripWire Fleet Server until Ctrl+C."""
-    server = create_fleet_server(host, port, data_dir, secure_cookies=secure_cookies)
-    actual_host, actual_port = server.server_address
-    print(f"TripWire OS Fleet Server listening on http://{actual_host}:{actual_port}")
+    if not (tls_cert and tls_key) and not _is_loopback(host) and not allow_insecure_http and not secure_cookies:
+        raise ValueError(
+            "Refusing to serve the dashboard to the network over plain HTTP: passwords, tokens and photos would "
+            "travel unencrypted. Use --tls-cert and --tls-key, run it behind an HTTPS proxy with --secure-cookies, "
+            "or pass --allow-insecure-http on a network you fully trust."
+        )
+    server = create_fleet_server(host, port, data_dir, secure_cookies=secure_cookies, tls_cert=tls_cert, tls_key=tls_key)
+    actual_host, actual_port = server.server_address[:2]
+    scheme = "https" if tls_cert else "http"
+    print(f"TripWire OS Fleet Server listening on {scheme}://{actual_host}:{actual_port}")
     print(f"Data directory: {server.db.data_dir}")
-    print("Open the URL above in your browser to create an admin account and enroll laptops. Press Ctrl+C to stop.")
+    if server.setup_code:
+        print(f"First-time setup code: {server.setup_code}")
+        print("Type it on the web page to create the admin account. It works once and only until this server stops.")
+    print("Press Ctrl+C to stop.")
     try:
         server.serve_forever()
     except KeyboardInterrupt:
