@@ -1,13 +1,63 @@
-"""Self-contained HTML/CSS/JS Web Dashboard for TripWire OS Fleet Server."""
+"""Self-contained HTML/CSS/JS Web Dashboard for TripWire OS Fleet Server.
+
+It is also an installable app: a web app manifest, icons and a service
+worker let a phone add it to the home screen and receive push notifications.
+"""
 
 from __future__ import annotations
+
+from importlib import resources
+
+APP_NAME = "TripWire Fleet"
+THEME_COLOR = "#0b1020"
+_ICONS = {"icon-192": "icon-192.png", "icon-512": "icon-512.png", "maskable-512": "maskable-512.png",
+          "apple-touch-180": "apple-touch-180.png", "badge-96": "badge-96.png"}
+
+
+def app_icon_png(name: str) -> bytes | None:
+    """The PNG for /icons/<name>.png, or None."""
+    filename = _ICONS.get(name)
+    if not filename:
+        return None
+    try:
+        return resources.files("tripwire.server").joinpath("static", filename).read_bytes()
+    except (FileNotFoundError, OSError):
+        return None
+
+
+def web_manifest() -> dict:
+    return {
+        "name": "TripWire OS Fleet Console",
+        "short_name": APP_NAME,
+        "description": "Your laptops, their alerts, and remote lock, alarm and locate.",
+        "id": "/",
+        "start_url": "/?source=app",
+        "scope": "/",
+        "display": "standalone",
+        "orientation": "portrait",
+        "background_color": THEME_COLOR,
+        "theme_color": THEME_COLOR,
+        "icons": [
+            {"src": "/icons/icon-192.png", "sizes": "192x192", "type": "image/png", "purpose": "any"},
+            {"src": "/icons/icon-512.png", "sizes": "512x512", "type": "image/png", "purpose": "any"},
+            {"src": "/icons/maskable-512.png", "sizes": "512x512", "type": "image/png", "purpose": "maskable"},
+        ],
+    }
 
 DASHBOARD_HTML = """<!DOCTYPE html>
 <html lang="en">
 <head>
 <meta charset="utf-8">
-<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
 <title>TripWire OS - Fleet Security Console</title>
+<link rel="manifest" href="/manifest.webmanifest">
+<meta name="theme-color" content="#0b1020">
+<link rel="icon" type="image/png" href="/icons/icon-192.png">
+<link rel="apple-touch-icon" href="/icons/apple-touch-180.png">
+<meta name="apple-mobile-web-app-capable" content="yes">
+<meta name="mobile-web-app-capable" content="yes">
+<meta name="apple-mobile-web-app-title" content="TripWire">
+<meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
 <style>
   :root {
     --bg: #0b1020;
@@ -73,6 +123,8 @@ DASHBOARD_HTML = """<!DOCTYPE html>
   .badge.offline { color: #fca5a5; border-color: rgba(239,68,68,0.35); background: rgba(239,68,68,0.1); }
   .badge.risk { color: #fde68a; border-color: rgba(245,158,11,0.4); background: rgba(245,158,11,0.15); }
   .row-actions { display: flex; gap: 6px; flex-wrap: wrap; }
+  tr.focus-row td { background: rgba(79, 140, 255, 0.18); transition: background 0.6s; }
+  table.stack tr.focus-row { outline: 2px solid var(--accent); }
   .row-actions button { white-space: nowrap; overflow-wrap: normal; }
   .toolbar { display: flex; align-items: center; justify-content: space-between; gap: 12px; flex-wrap: wrap; margin-bottom: 12px; }
   .toolbar-left { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; }
@@ -136,6 +188,8 @@ DASHBOARD_HTML = """<!DOCTYPE html>
   <div id="header-user" class="hidden" style="display:flex;align-items:center;gap:12px;">
     <span id="whoami" class="muted"></span>
     <button class="secondary" data-action="refresh">Refresh</button>
+    <button class="hidden" id="install-button" data-action="install">Install app</button>
+    <button class="secondary" data-action="notifications">Alerts</button>
     <button class="secondary" data-action="security">Security</button>
     <button class="secondary" data-action="logout">Sign out</button>
   </div>
@@ -306,6 +360,30 @@ DASHBOARD_HTML = """<!DOCTYPE html>
     <div id="location-list"></div>
     <div style="display:flex;gap:8px;justify-content:flex-end;margin-top:10px;">
       <button class="secondary" data-action="close" data-modal="location-modal">Close</button>
+    </div>
+  </div>
+</div>
+
+<!-- Notifications Modal -->
+<div id="notify-modal" class="modal-backdrop">
+  <div class="modal">
+    <h2>Alerts on this phone</h2>
+    <div id="notify-error" class="error-box hidden"></div>
+    <div id="notify-ok" class="ok-box hidden"></div>
+    <p class="muted" id="notify-intro" style="margin-top:0;">Get a notification on this phone or computer when something happens on one of your laptops, even when this app is closed.</p>
+    <div id="notify-install-tip" class="hidden">
+      <p class="muted"><strong>iPhone:</strong> notifications only work in the installed app. Press the Share button, then <strong>Add to Home Screen</strong>, open TripWire from the home screen and come back here.</p>
+    </div>
+    <div id="notify-actions" style="display:flex;gap:8px;flex-wrap:wrap;margin-bottom:12px;">
+      <button id="notify-on" data-action="notify-on">Turn on for this phone</button>
+      <button id="notify-off" class="secondary hidden" data-action="notify-off">Turn off for this phone</button>
+      <button id="notify-test" class="secondary hidden" data-action="notify-test">Send a test</button>
+    </div>
+    <h3 style="font-size:14px;margin:6px 0;">Tell me when</h3>
+    <div id="notify-types" style="display:flex;flex-direction:column;align-items:stretch;"></div>
+    <p class="muted" id="notify-phones" style="font-size:12px;"></p>
+    <div style="display:flex;gap:8px;justify-content:flex-end;margin-top:10px;">
+      <button class="secondary" data-action="close" data-modal="notify-modal">Close</button>
     </div>
   </div>
 </div>
@@ -504,6 +582,7 @@ function labelCells(tbody) {
 
 async function refreshAll() {
   await Promise.all([loadDevices(), loadEvents(), loadCommands()]);
+  applyFocus();
 }
 
 async function loadDevices() {
@@ -527,7 +606,7 @@ async function loadDevices() {
     return;
   }
   tbody.innerHTML = devicesCache.map(d => `
-    <tr>
+    <tr data-device-row="${esc(d.device_id)}">
       <td><strong>${esc(d.name)}</strong><div class="muted">${esc(d.hostname || d.device_id)}</div></td>
       <td><span class="badge ${d.online ? 'online' : 'offline'}">${d.online ? 'Online' : 'Offline'}</span></td>
       <td>${esc(d.os_info || '-')}<div class="muted">${esc(d.username || '')} ${d.last_ip ? '· ' + esc(d.last_ip) : ''}</div></td>
@@ -783,6 +862,142 @@ function openPhoto(url, caption) {
   document.getElementById('photo-modal').classList.add('open');
 }
 
+// ---- Installable app and notifications ----
+let installPrompt = null;
+let swRegistration = null;
+const standalone = () => window.matchMedia('(display-mode: standalone)').matches || navigator.standalone === true;
+const isIOS = () => /iphone|ipad|ipod/i.test(navigator.userAgent);
+
+window.addEventListener('beforeinstallprompt', (ev) => {
+  ev.preventDefault();
+  installPrompt = ev;
+  show('install-button', true);
+});
+window.addEventListener('appinstalled', () => { installPrompt = null; show('install-button', false); });
+
+async function installApp() {
+  if (!installPrompt) return;
+  installPrompt.prompt();
+  await installPrompt.userChoice.catch(() => null);
+  installPrompt = null;
+  show('install-button', false);
+}
+
+if ('serviceWorker' in navigator) {
+  navigator.serviceWorker.register('/sw.js').then(reg => { swRegistration = reg; }).catch(() => {});
+  navigator.serviceWorker.addEventListener('message', (ev) => {
+    if (ev.data && ev.data.type === 'open') openFromNotification(ev.data.url);
+  });
+}
+
+function keyBytes(b64) {
+  const pad = '='.repeat((4 - b64.length % 4) % 4);
+  const raw = atob((b64 + pad).replace(/-/g, '+').replace(/_/g, '/'));
+  return Uint8Array.from(raw, c => c.charCodeAt(0));
+}
+async function currentSubscription() {
+  if (!('serviceWorker' in navigator) || !('PushManager' in window)) return null;
+  const reg = swRegistration || await navigator.serviceWorker.ready;
+  return reg.pushManager.getSubscription();
+}
+function phoneLabel() {
+  const ua = navigator.userAgent;
+  const kind = /android/i.test(ua) ? 'Android' : isIOS() ? 'iPhone' : /windows/i.test(ua) ? 'Windows' : /mac/i.test(ua) ? 'Mac' : 'Browser';
+  return kind + (standalone() ? ' app' : ' browser');
+}
+
+let notifyConfig = null;
+async function openNotifications() {
+  showError('notify-error', null); show('notify-ok', false);
+  document.getElementById('notify-modal').classList.add('open');
+  try { notifyConfig = await api('/api/push/config'); } catch (err) { showError('notify-error', err); return; }
+  const supported = 'serviceWorker' in navigator && 'PushManager' in window && 'Notification' in window;
+  show('notify-install-tip', isIOS() && !standalone());
+  const types = document.getElementById('notify-types');
+  types.innerHTML = Object.entries(notifyConfig.types).map(([key, label]) =>
+    `<label style="display:flex;gap:8px;align-items:flex-start;margin:6px 0;cursor:pointer;text-align:left;">
+       <input type="checkbox" data-pref="${esc(key)}" style="width:auto;margin:3px 0 0;" ${notifyConfig.prefs[key] ? 'checked' : ''}>
+       <span>${esc(label)}</span></label>`).join('');
+  const phones = notifyConfig.phones || [];
+  document.getElementById('notify-phones').textContent = phones.length
+    ? `Alerts go to ${phones.length} phone${phones.length > 1 ? 's' : ''} or browser${phones.length > 1 ? 's' : ''}: ` + phones.map(p => p.label || 'unnamed').join(', ') + '.'
+    : 'No phone gets alerts yet.';
+  if (!notifyConfig.available) {
+    showError('notify-error', new Error(notifyConfig.problem));
+  } else if (!supported) {
+    showError('notify-error', new Error(isIOS() ? 'Install the app first (see below), then open it from the home screen.' : 'This browser cannot receive notifications. Use Chrome, Edge, Firefox or Safari.'));
+  } else if (!window.isSecureContext) {
+    showError('notify-error', new Error('Notifications need https://. Open this page over https.'));
+  }
+  const sub = supported ? await currentSubscription().catch(() => null) : null;
+  const on = !!sub;
+  const usable = notifyConfig.available && supported && window.isSecureContext;
+  show('notify-on', !on); show('notify-off', on); show('notify-test', on);
+  document.getElementById('notify-on').disabled = !usable;
+}
+
+async function notifyOn() {
+  showError('notify-error', null); show('notify-ok', false);
+  try {
+    const permission = await Notification.requestPermission();
+    if (permission !== 'granted') throw new Error('Notifications are blocked. Allow them for this site in the phone settings, then try again.');
+    const reg = swRegistration || await navigator.serviceWorker.ready;
+    let sub = await reg.pushManager.getSubscription();
+    if (!sub) sub = await reg.pushManager.subscribe({ userVisibleOnly: true, applicationServerKey: keyBytes(notifyConfig.public_key) });
+    await api('/api/push/subscribe', { method: 'POST', body: JSON.stringify({ subscription: sub.toJSON(), label: phoneLabel() }) });
+    await openNotifications();
+    const ok = document.getElementById('notify-ok'); ok.textContent = 'Alerts are on for this phone.'; show('notify-ok', true);
+  } catch (err) { showError('notify-error', err); }
+}
+
+async function notifyOff() {
+  showError('notify-error', null);
+  try {
+    const sub = await currentSubscription();
+    if (sub) {
+      await api('/api/push/unsubscribe', { method: 'POST', body: JSON.stringify({ endpoint: sub.endpoint }) });
+      await sub.unsubscribe();
+    }
+    await openNotifications();
+  } catch (err) { showError('notify-error', err); }
+}
+
+async function notifyTest() {
+  showError('notify-error', null); show('notify-ok', false);
+  try {
+    const res = await api('/api/push/test', { method: 'POST', body: '{}' });
+    const ok = document.getElementById('notify-ok');
+    ok.textContent = `Sent to ${res.sent} phone${res.sent > 1 ? 's' : ''}. It should arrive in a few seconds.`;
+    show('notify-ok', true);
+  } catch (err) { showError('notify-error', err); }
+}
+
+async function savePrefs() {
+  const prefs = {};
+  document.querySelectorAll('#notify-types [data-pref]').forEach(box => { prefs[box.dataset.pref] = box.checked; });
+  try { await api('/api/push/prefs', { method: 'POST', body: JSON.stringify({ prefs }) }); }
+  catch (err) { showError('notify-error', err); }
+}
+
+let focusDevice = new URLSearchParams(location.search).get('device');
+function openFromNotification(url) {
+  try { focusDevice = new URL(url, location.origin).searchParams.get('device'); } catch (e) { focusDevice = null; }
+  refreshAll();
+}
+function applyFocus() {
+  if (!focusDevice) return;
+  const row = document.querySelector(`[data-device-row="${CSS.escape(focusDevice)}"]`);
+  const filter = document.getElementById('filter-device');
+  if (filter && [...filter.options].some(o => o.value === focusDevice)) { filter.value = focusDevice; loadEvents(); }
+  if (row) {
+    row.classList.add('focus-row');
+    row.scrollIntoView({ behavior: 'smooth', block: 'center' });
+    setTimeout(() => row.classList.remove('focus-row'), 4000);
+  }
+  focusDevice = null;
+  if (location.search) history.replaceState(null, '', '/');
+}
+
 // All clicks go through data-action attributes, so no script runs from page markup
 // (the Content-Security-Policy forbids inline scripts).
 document.addEventListener('click', (ev) => {
@@ -805,6 +1020,11 @@ document.addEventListener('click', (ev) => {
     case 'locations': openLocations(d.id, d.name); break;
     case 'pair-again': pairAgain(d.id, d.name); break;
     case 'security': openSecurity(); break;
+    case 'install': installApp(); break;
+    case 'notifications': openNotifications(); break;
+    case 'notify-on': notifyOn(); break;
+    case 'notify-off': notifyOff(); break;
+    case 'notify-test': notifyTest(); break;
     case 'totp-start': totpStart(); break;
     case 'totp-enable': totpEnable(); break;
     case 'totp-disable': totpDisable(); break;
@@ -817,9 +1037,98 @@ document.getElementById('auth-form').addEventListener('submit', submitAuth);
 document.getElementById('command-form').addEventListener('submit', submitCommand);
 document.getElementById('filter-device').addEventListener('change', loadEvents);
 document.getElementById('filter-risky').addEventListener('change', loadEvents);
+document.getElementById('notify-types').addEventListener('change', savePrefs);
 
 checkSession();
 setInterval(() => {
   if (!document.getElementById('app-view').classList.contains('hidden')) refreshAll();
 }, 15000);
+"""
+
+# The service worker: shows push notifications (even when the app is closed),
+# opens the right laptop when one is tapped, and shows a short page when the
+# server cannot be reached. It never caches laptops, events or photos.
+SERVICE_WORKER_JS = r"""const OFFLINE_PAGE = `<!DOCTYPE html><html lang="en"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1"><title>TripWire Fleet</title>
+<style>body{margin:0;font-family:system-ui,sans-serif;background:#0b1020;color:#e8eefc;display:flex;min-height:100vh;align-items:center;justify-content:center;text-align:center;padding:24px}
+p{color:#93a3c7;line-height:1.5}button{margin-top:16px;background:#4f8cff;color:#fff;border:0;border-radius:8px;padding:12px 20px;font-size:16px}</style></head>
+<body><div><h1>Cannot reach your Fleet Server</h1><p>Check that this phone is online and that the server computer is running.<br>Alerts still arrive when it is back.</p>
+<button onclick="location.reload()">Try again</button></div></body></html>`;
+
+self.addEventListener('install', () => self.skipWaiting());
+self.addEventListener('activate', (event) => event.waitUntil(self.clients.claim()));
+
+self.addEventListener('fetch', (event) => {
+  if (event.request.mode !== 'navigate') return;
+  event.respondWith(fetch(event.request).catch(() =>
+    new Response(OFFLINE_PAGE, { headers: { 'Content-Type': 'text/html; charset=utf-8' } })));
+});
+
+async function photoData(url) {
+  try {
+    const res = await fetch(url, { credentials: 'include' });
+    if (!res.ok) return undefined;
+    const buf = new Uint8Array(await res.arrayBuffer());
+    if (buf.length > 400000) return undefined;
+    let text = '';
+    for (let i = 0; i < buf.length; i += 0x8000) text += String.fromCharCode.apply(null, buf.subarray(i, i + 0x8000));
+    return `data:${res.headers.get('Content-Type') || 'image/jpeg'};base64,${btoa(text)}`;
+  } catch (e) {
+    return undefined;
+  }
+}
+
+self.addEventListener('push', (event) => {
+  let data = {};
+  try { data = event.data ? event.data.json() : {}; } catch (e) { data = { body: event.data ? event.data.text() : '' }; }
+  const url = data.device_id ? `/?device=${encodeURIComponent(data.device_id)}` : '/';
+  event.waitUntil((async () => {
+    const options = {
+      body: data.body || '',
+      icon: '/icons/icon-192.png',
+      badge: '/icons/badge-96.png',
+      tag: (data.kind || 'tripwire') + ':' + (data.device_id || ''),
+      renotify: true,
+      requireInteraction: data.kind !== 'test',
+      timestamp: Date.now(),
+      data: { url },
+    };
+    if (data.image) {
+      const image = await photoData(data.image);
+      if (image) options.image = image;
+    }
+    await self.registration.showNotification(data.title || 'TripWire', options);
+  })());
+});
+
+self.addEventListener('notificationclick', (event) => {
+  event.notification.close();
+  const url = (event.notification.data && event.notification.data.url) || '/';
+  event.waitUntil((async () => {
+    const windows = await self.clients.matchAll({ type: 'window', includeUncontrolled: true });
+    for (const client of windows) {
+      if (new URL(client.url).origin === self.location.origin) {
+        await client.focus();
+        client.postMessage({ type: 'open', url });
+        return;
+      }
+    }
+    await self.clients.openWindow(url);
+  })());
+});
+
+self.addEventListener('pushsubscriptionchange', (event) => {
+  // The push service replaced this phone's address: sign it up again.
+  event.waitUntil((async () => {
+    const config = await fetch('/api/push/config', { credentials: 'include' }).then(r => r.ok ? r.json() : null).catch(() => null);
+    if (!config || !config.public_key) return;
+    const pad = '='.repeat((4 - config.public_key.length % 4) % 4);
+    const key = Uint8Array.from(atob((config.public_key + pad).replace(/-/g, '+').replace(/_/g, '/')), c => c.charCodeAt(0));
+    const sub = await self.registration.pushManager.subscribe({ userVisibleOnly: true, applicationServerKey: key });
+    await fetch('/api/push/subscribe', {
+      method: 'POST', credentials: 'include', headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ subscription: sub.toJSON(), label: 'Renewed' }),
+    });
+  })());
+});
 """

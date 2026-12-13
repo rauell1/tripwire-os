@@ -12,6 +12,7 @@ import ssl
 import threading
 import time
 import urllib.parse
+from datetime import datetime, timezone
 from http import HTTPStatus
 from http.cookies import SimpleCookie
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -20,7 +21,8 @@ from typing import Any
 
 from ..core import totp
 from ..core.qr import qr_svg
-from .dashboard import DASHBOARD_HTML, DASHBOARD_JS
+from . import webpush
+from .dashboard import DASHBOARD_HTML, DASHBOARD_JS, SERVICE_WORKER_JS, app_icon_png, web_manifest
 from .db import FleetDatabase, hash_token
 
 # Commands an admin can send to a laptop, and whether the admin password is
@@ -38,9 +40,14 @@ MAX_BODY_BYTES = 12 * 1024 * 1024  # 12 MB (allows batched events + JPEG images)
 
 
 CONTENT_SECURITY_POLICY = (
-    "default-src 'none'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self'; "
-    "connect-src 'self'; form-action 'self'; frame-ancestors 'none'; base-uri 'none'"
+    "default-src 'none'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; "
+    "connect-src 'self'; worker-src 'self'; manifest-src 'self'; form-action 'self'; frame-ancestors 'none'; "
+    "base-uri 'none'"
 )
+# The Android app's package name; its signing key fingerprint is given to `server start`.
+ANDROID_PACKAGE = "io.github.rauell1.tripwire"
+# Risky events older than this when they arrive (a laptop that was offline) are not pushed.
+PUSH_MAX_EVENT_AGE_SECONDS = 6 * 3600
 
 
 class AttemptThrottle:
@@ -98,8 +105,12 @@ class FleetServer(ThreadingHTTPServer):
     daemon_threads = True
 
     def __init__(self, server_address: tuple[str, int], db: FleetDatabase, *, secure_cookies: bool = False,
-                 ssl_context: ssl.SSLContext | None = None, setup_code: str | None = None) -> None:
+                 ssl_context: ssl.SSLContext | None = None, setup_code: str | None = None,
+                 android_fingerprints: list[str] | None = None, offline_after_minutes: int = 30) -> None:
         self.db = db
+        self.android_fingerprints = [fp.strip().upper() for fp in (android_fingerprints or []) if fp.strip()]
+        self.push = webpush.PushSender(db, db.data_dir)
+        self.offline_watcher = webpush.OfflineWatcher(db, self.push, after_minutes=offline_after_minutes)
         self.secure_cookies = secure_cookies or ssl_context is not None
         self.throttle = AttemptThrottle()
         # Until an admin exists, creating one needs this one-time code, which is
@@ -113,6 +124,12 @@ class FleetServer(ThreadingHTTPServer):
             # The handshake runs in each connection's own thread (with its
             # timeout), so one slow client cannot hold up everyone else.
             self.socket = ssl_context.wrap_socket(self.socket, server_side=True, do_handshake_on_connect=False)
+        self.offline_watcher.start()
+
+    def server_close(self) -> None:
+        self.offline_watcher.stop()
+        self.push.stop()
+        super().server_close()
 
 
 class _FleetRequestHandler(BaseHTTPRequestHandler):
@@ -145,11 +162,11 @@ class _FleetRequestHandler(BaseHTTPRequestHandler):
     def log_message(self, format: str, *args: Any) -> None:  # noqa: A002
         logging.getLogger("tripwire.server").info("%s - %s", self.address_string(), format % args)
 
-    def _send_security_headers(self) -> None:
+    def _send_security_headers(self, cache: str | None = None) -> None:
         self.send_header("X-Content-Type-Options", "nosniff")
         self.send_header("X-Frame-Options", "DENY")
         self.send_header("Referrer-Policy", "no-referrer")
-        self.send_header("Cache-Control", "no-store")
+        self.send_header("Cache-Control", cache or "no-store")
         self.send_header("Content-Security-Policy", CONTENT_SECURITY_POLICY)
         if self.server.secure_cookies:
             self.send_header("Strict-Transport-Security", "max-age=31536000")
@@ -176,6 +193,17 @@ class _FleetRequestHandler(BaseHTTPRequestHandler):
         self._send_security_headers()
         self.end_headers()
         self.wfile.write(body)
+
+    def _send_bytes(self, data: bytes, content_type: str, *, cache: str | None = None,
+                    extra_headers: dict[str, str] | None = None) -> None:
+        self.send_response(HTTPStatus.OK)
+        self.send_header("Content-Type", content_type)
+        self.send_header("Content-Length", str(len(data)))
+        for name, value in (extra_headers or {}).items():
+            self.send_header(name, value)
+        self._send_security_headers(cache=cache)
+        self.end_headers()
+        self.wfile.write(data)
 
     def _read_json(self) -> dict[str, Any]:
         raw_len = self.headers.get("Content-Length")
@@ -224,6 +252,27 @@ class _FleetRequestHandler(BaseHTTPRequestHandler):
             self._send_json(HTTPStatus.UNAUTHORIZED, {"error": "Invalid device credentials."})
             return None
         return device
+
+    def _push_for_event(self, device: dict[str, Any], record: dict[str, Any], image_filename: str | None) -> None:
+        if not self.server.push.available:
+            return
+        try:
+            stamp = datetime.fromisoformat(str(record.get("timestamp", "")).replace("Z", "+00:00"))
+            if stamp.tzinfo is None:
+                stamp = stamp.replace(tzinfo=timezone.utc)
+            if (datetime.now(timezone.utc) - stamp).total_seconds() > PUSH_MAX_EVENT_AGE_SECONDS:
+                return
+        except ValueError:
+            pass
+        image_url = None
+        if image_filename:
+            image_url = (f"/api/images/{urllib.parse.quote(device['device_id'], safe='')}/"
+                         f"{urllib.parse.quote(image_filename, safe='')}")
+        found = webpush.notification_for_event(device["name"], record, image_url)
+        if found:
+            kind, message = found
+            self.server.push.notify(kind, {**message, "device_id": device["device_id"],
+                                           "event_id": str(record.get("event_id") or "")})
 
     def _origin(self) -> str:
         scheme = "https" if self.server.secure_cookies else "http"
@@ -275,6 +324,52 @@ class _FleetRequestHandler(BaseHTTPRequestHandler):
 
         if path == "/app.js":
             self._send_html(DASHBOARD_JS, "text/javascript; charset=utf-8")
+            return
+
+        if path == "/manifest.webmanifest":
+            self._send_bytes(json.dumps(web_manifest()).encode("utf-8"), "application/manifest+json",
+                             cache="public, max-age=3600")
+            return
+
+        if path == "/sw.js":
+            # no-store so a new server version replaces the old worker on the next visit
+            self._send_bytes(SERVICE_WORKER_JS.encode("utf-8"), "text/javascript; charset=utf-8")
+            return
+
+        if path.startswith("/icons/") and path.endswith(".png"):
+            name = path[len("/icons/"):-len(".png")]
+            data = app_icon_png(name)
+            if data is None:
+                self._send_json(HTTPStatus.NOT_FOUND, {"error": "Not found."})
+                return
+            self._send_bytes(data, "image/png", cache="public, max-age=86400")
+            return
+
+        if path == "/.well-known/assetlinks.json":
+            # Lets the Android app open this server full screen, without a browser address bar.
+            links = [{"relation": ["delegate_permission/common.handle_all_urls"],
+                      "target": {"namespace": "android_app", "package_name": ANDROID_PACKAGE,
+                                 "sha256_cert_fingerprints": self.server.android_fingerprints}}]
+            self._send_bytes(json.dumps(links if self.server.android_fingerprints else []).encode("utf-8"),
+                             "application/json", cache="public, max-age=3600")
+            return
+
+        if path == "/api/push/config":
+            user = self._require_admin()
+            if not user:
+                return
+            push = self.server.push
+            self._send_json(HTTPStatus.OK, {
+                "available": push.available,
+                "problem": push.problem,
+                "public_key": push.public_key,
+                "types": webpush.NOTIFICATION_TYPES,
+                "prefs": {**webpush.DEFAULT_PREFS, **self.server.db.get_notify_prefs(user["id"])},
+                "phones": [{"label": sub.get("label"), "created_at": sub.get("created_at"),
+                            "last_sent_at": sub.get("last_sent_at"), "endpoint_hint": sub["endpoint"][-12:]}
+                           for sub in self.server.db.push_subscriptions(user["id"])],
+                "secure": self.server.secure_cookies,
+            })
             return
 
         if path == "/api/health":
@@ -566,6 +661,55 @@ class _FleetRequestHandler(BaseHTTPRequestHandler):
             return
 
         # ---- Agent Sync API ----
+        if path in {"/api/push/subscribe", "/api/push/unsubscribe", "/api/push/prefs", "/api/push/test"}:
+            user = self._require_admin()
+            if not user:
+                return
+            push = self.server.push
+            if path == "/api/push/prefs":
+                prefs = body.get("prefs") if isinstance(body.get("prefs"), dict) else {}
+                clean = {key: bool(prefs.get(key, True)) for key in webpush.NOTIFICATION_TYPES}
+                self.server.db.set_notify_prefs(user["id"], clean)
+                self._send_json(HTTPStatus.OK, {"ok": True, "prefs": clean})
+                return
+            if path == "/api/push/unsubscribe":
+                self.server.db.delete_push_subscription(str(body.get("endpoint", "")), user["id"])
+                self._send_json(HTTPStatus.OK, {"ok": True})
+                return
+            if not push.available:
+                self._send_json(HTTPStatus.SERVICE_UNAVAILABLE, {"error": push.problem or webpush.INSTALL_HINT})
+                return
+            if path == "/api/push/subscribe":
+                sub = body.get("subscription") if isinstance(body.get("subscription"), dict) else {}
+                keys = sub.get("keys") if isinstance(sub.get("keys"), dict) else {}
+                endpoint, p256dh, auth = str(sub.get("endpoint", "")), str(keys.get("p256dh", "")), str(keys.get("auth", ""))
+                if not webpush.valid_endpoint(endpoint):
+                    self._send_json(HTTPStatus.BAD_REQUEST, {"error": "This browser's push service is not supported."})
+                    return
+                try:
+                    if len(webpush.b64url_decode(p256dh)) != 65 or len(webpush.b64url_decode(auth)) < 16:
+                        raise ValueError
+                except ValueError:
+                    self._send_json(HTTPStatus.BAD_REQUEST, {"error": "The browser sent incomplete keys. Try again."})
+                    return
+                self.server.db.add_push_subscription(user["id"], endpoint, p256dh, auth, str(body.get("label", "")))
+                self._send_json(HTTPStatus.OK, {"ok": True})
+                return
+            # test
+            phones = self.server.db.push_subscriptions(user["id"])
+            if not phones:
+                self._send_json(HTTPStatus.BAD_REQUEST, {"error": "Turn on notifications on this phone first."})
+                return
+            results = [push.send_to(phone, {"kind": "test", "title": "TripWire test notification",
+                                            "body": "Notifications from your Fleet Server are working."})
+                       for phone in phones]
+            sent = sum(1 for ok, _ in results if ok)
+            if not sent:
+                self._send_json(HTTPStatus.BAD_GATEWAY, {"error": results[0][1]})
+                return
+            self._send_json(HTTPStatus.OK, {"ok": True, "sent": sent})
+            return
+
         if path == "/api/agent/pair":
             if self._throttled("pair"):
                 return
@@ -597,6 +741,13 @@ class _FleetRequestHandler(BaseHTTPRequestHandler):
             )
             if isinstance(body.get("location"), dict):
                 self.server.db.record_location(device["device_id"], body["location"], seen_from_ip=self._client())
+            if isinstance(body.get("status"), dict) and body["status"].get("agent_stopping"):
+                # A clean stop is told straight away, and the quiet spell that follows is not told again.
+                self.server.db.set_offline_notified(device["device_id"], True)
+                self.server.push.notify("laptop_offline", {
+                    "title": f"TripWire was stopped on {device['name']}",
+                    "body": "The agent was stopped, so this laptop is not watched until it starts again.",
+                    "device_id": device["device_id"]})
             pending = self.server.db.pending_commands(device["device_id"])
             self._send_json(HTTPStatus.OK, {"ok": True, "commands": pending})
             return
@@ -626,6 +777,7 @@ class _FleetRequestHandler(BaseHTTPRequestHandler):
                         image_filename = None
                 if self.server.db.ingest_event(device["device_id"], record, image_filename=image_filename):
                     accepted += 1
+                    self._push_for_event(device, record, image_filename)
             self._send_json(HTTPStatus.OK, {"ok": True, "accepted": accepted})
             return
 
@@ -692,6 +844,7 @@ def create_fleet_server(
     tls_cert: str | Path | None = None,
     tls_key: str | Path | None = None,
     setup_code: str | None = None,
+    android_fingerprints: list[str] | None = None,
 ) -> FleetServer:
     """Create a configured FleetServer without blocking (useful for tests & embedding)."""
     context = None
@@ -700,7 +853,8 @@ def create_fleet_server(
             raise ValueError("Give both --tls-cert and --tls-key.")
         context = build_ssl_context(tls_cert, tls_key)
     db = FleetDatabase(data_dir)
-    return FleetServer((host, port), db, secure_cookies=secure_cookies, ssl_context=context, setup_code=setup_code)
+    return FleetServer((host, port), db, secure_cookies=secure_cookies, ssl_context=context, setup_code=setup_code,
+                       android_fingerprints=android_fingerprints)
 
 
 def network_addresses() -> list[str]:
@@ -736,6 +890,7 @@ def run_fleet_server(
     tls_cert: str | Path | None = None,
     tls_key: str | Path | None = None,
     allow_insecure_http: bool = False,
+    android_fingerprints: list[str] | None = None,
 ) -> None:
     """Run the TripWire Fleet Server until Ctrl+C."""
     if not (tls_cert and tls_key) and not _is_loopback(host) and not allow_insecure_http and not secure_cookies:
@@ -744,7 +899,8 @@ def run_fleet_server(
             "travel unencrypted. Use --tls-cert and --tls-key, run it behind an HTTPS proxy with --secure-cookies, "
             "or pass --allow-insecure-http on a network you fully trust."
         )
-    server = create_fleet_server(host, port, data_dir, secure_cookies=secure_cookies, tls_cert=tls_cert, tls_key=tls_key)
+    server = create_fleet_server(host, port, data_dir, secure_cookies=secure_cookies, tls_cert=tls_cert, tls_key=tls_key,
+                                 android_fingerprints=android_fingerprints)
     actual_host, actual_port = server.server_address[:2]
     scheme = "https" if tls_cert else "http"
     print(f"TripWire OS Fleet Server listening on {scheme}://{actual_host}:{actual_port}")
@@ -753,6 +909,10 @@ def run_fleet_server(
             shown = f"[{address}]" if ":" in address else address
             print(f"Open it from a phone or laptop on this network: {scheme}://{shown}:{actual_port}")
     print(f"Data directory: {server.db.data_dir}")
+    if server.push.available:
+        print("Phone notifications: ready. Turn them on in the Fleet Console under Alerts.")
+    else:
+        print(f"Phone notifications: off. {server.push.problem}")
     if server.setup_code:
         print(f"First-time setup code: {server.setup_code}")
         print("Type it on the web page to create the admin account. It works once and only until this server stops.")

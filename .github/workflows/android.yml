@@ -1,0 +1,156 @@
+name: Android app
+
+# Builds the TripWire Android app: the Fleet Console in a full screen Chrome
+# window (Trusted Web Activity) with laptop alerts as phone notifications.
+#
+# Signing: add these repository secrets so every release is signed with the
+# same key (Android refuses an update signed with a different key):
+#   ANDROID_KEYSTORE_BASE64     the keystore file, base64 encoded
+#   ANDROID_KEYSTORE_PASSWORD   its password
+#   ANDROID_KEY_ALIAS           the key alias (default: tripwire)
+#   ANDROID_KEY_PASSWORD        the key password (default: the keystore password)
+# Without them the app is signed with a one time key and the job summary says so.
+
+on:
+  pull_request:
+    paths:
+      - "android/**"
+      - ".github/workflows/android.yml"
+  workflow_dispatch:
+    inputs:
+      host:
+        description: "Fleet Server host name the app opens"
+        required: false
+        default: "tripwire.rauell.systems"
+        type: string
+  workflow_call:
+    inputs:
+      tag:
+        description: "Release tag, for example v1.9.0"
+        required: true
+        type: string
+
+permissions:
+  contents: read
+
+jobs:
+  build-android:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Java
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "17"
+
+      - name: Set up Gradle
+        uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: "8.14.3"
+
+      - name: Work out version and host
+        id: meta
+        env:
+          TAG_INPUT: ${{ inputs.tag }}
+          HOST_INPUT: ${{ inputs.host }}
+          HOST_VAR: ${{ vars.TRIPWIRE_APP_HOST }}
+        run: |
+          TAG="${TAG_INPUT}"
+          if [ -z "$TAG" ]; then
+            TAG="v$(grep -m1 '^appVersionName=' android/gradle.properties | cut -d= -f2)"
+          fi
+          VERSION="${TAG#v}"
+          if ! echo "$VERSION" | grep -Eq '^[0-9]+\.[0-9]+\.[0-9]+$'; then
+            echo "::error::Tag $TAG is not of the form v1.2.3"; exit 1
+          fi
+          IFS=. read -r MAJOR MINOR PATCH <<< "$VERSION"
+          CODE=$((MAJOR * 10000 + MINOR * 100 + PATCH))
+          HOST="${HOST_INPUT:-${HOST_VAR:-tripwire.rauell.systems}}"
+          echo "tag=$TAG" >> "$GITHUB_OUTPUT"
+          echo "version=$VERSION" >> "$GITHUB_OUTPUT"
+          echo "code=$CODE" >> "$GITHUB_OUTPUT"
+          echo "host=$HOST" >> "$GITHUB_OUTPUT"
+
+      - name: Prepare signing key
+        id: key
+        env:
+          KEYSTORE_BASE64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
+          KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
+          KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
+          KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
+        run: |
+          STORE="$RUNNER_TEMP/tripwire-release.keystore"
+          if [ -n "$KEYSTORE_BASE64" ] && [ -n "$KEYSTORE_PASSWORD" ]; then
+            echo "$KEYSTORE_BASE64" | base64 --decode > "$STORE"
+            echo "TRIPWIRE_KEYSTORE_PASSWORD=$KEYSTORE_PASSWORD" >> "$GITHUB_ENV"
+            echo "TRIPWIRE_KEY_ALIAS=${KEY_ALIAS:-tripwire}" >> "$GITHUB_ENV"
+            echo "TRIPWIRE_KEY_PASSWORD=${KEY_PASSWORD:-$KEYSTORE_PASSWORD}" >> "$GITHUB_ENV"
+            echo "kind=saved" >> "$GITHUB_OUTPUT"
+          else
+            PASS="$(openssl rand -hex 24)"
+            echo "::add-mask::$PASS"
+            keytool -genkeypair -noprompt -keystore "$STORE" -storetype PKCS12 \
+              -alias tripwire -keyalg RSA -keysize 3072 -validity 10000 \
+              -dname "CN=TripWire OS" -storepass "$PASS" -keypass "$PASS"
+            echo "TRIPWIRE_KEYSTORE_PASSWORD=$PASS" >> "$GITHUB_ENV"
+            echo "TRIPWIRE_KEY_ALIAS=tripwire" >> "$GITHUB_ENV"
+            echo "TRIPWIRE_KEY_PASSWORD=$PASS" >> "$GITHUB_ENV"
+            echo "kind=one-time" >> "$GITHUB_OUTPUT"
+          fi
+          echo "TRIPWIRE_KEYSTORE=$STORE" >> "$GITHUB_ENV"
+
+      - name: Build the app
+        working-directory: android
+        run: |
+          gradle --no-daemon assembleRelease \
+            -PtripwireHost="${{ steps.meta.outputs.host }}" \
+            -PappVersionName="${{ steps.meta.outputs.version }}" \
+            -PappVersionCode="${{ steps.meta.outputs.code }}"
+
+      - name: Check the signature and write the summary
+        id: check
+        env:
+          TAG: ${{ steps.meta.outputs.tag }}
+          HOST: ${{ steps.meta.outputs.host }}
+          KEY_KIND: ${{ steps.key.outputs.kind }}
+        run: |
+          APK=android/app/build/outputs/apk/release/app-release.apk
+          test -f "$APK" || { echo "::error::No signed APK was built"; ls -R android/app/build/outputs; exit 1; }
+          BUILD_TOOLS="$(ls -d "$ANDROID_HOME"/build-tools/* | sort -V | tail -1)"
+          "$BUILD_TOOLS/apksigner" verify --print-certs "$APK" | tee certs.txt
+          FINGERPRINT="$(grep -m1 'SHA-256 digest' certs.txt | awk '{print $NF}' | tr 'a-f' 'A-F' | sed 's/../&:/g; s/:$//')"
+          test -n "$FINGERPRINT" || { echo "::error::Could not read the signing fingerprint"; exit 1; }
+          mkdir -p dist-android
+          cp "$APK" "dist-android/TripWireOS-${TAG}-android.apk"
+          {
+            echo "## TripWire Android app ${TAG}"
+            echo
+            echo "Opens: https://${HOST}"
+            echo
+            echo "Signing key SHA-256 fingerprint:"
+            echo
+            echo '```'
+            echo "$FINGERPRINT"
+            echo '```'
+            echo
+            echo "Start the Fleet Server with this fingerprint so the app opens full screen with no address bar:"
+            echo
+            echo '```'
+            echo "tripwire server start --android-app-fingerprint $FINGERPRINT"
+            echo '```'
+            if [ "$KEY_KIND" = "one-time" ]; then
+              echo
+              echo "**Note:** no ANDROID_KEYSTORE_BASE64 secret is set, so this build used a one time key."
+              echo "The next build will have a different key and fingerprint, and Android will not install it"
+              echo "over this one. Add the signing secrets described in docs/MOBILE-APP.md for lasting releases."
+            fi
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Upload Android app
+        uses: actions/upload-artifact@v4
+        with:
+          name: android-apk
+          path: dist-android/*.apk

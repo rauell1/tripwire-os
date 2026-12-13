@@ -304,6 +304,9 @@ class TripWireEngine:
             event.risk_flags.append("off_hours")
 
         event_type = event.event_type.upper()
+        if event_type == "USB_STORAGE_CONNECTED" and self.screen_locked:
+            # The Fleet Server cannot see the lock state, so the event says so.
+            event.risk_flags.append("while_locked")
         user_key = (event.username or "").casefold()
         threshold = event.timestamp - timedelta(seconds=self.config.agent.correlation_window_seconds)
         # Discard stale failures so this context stays small and predictable.

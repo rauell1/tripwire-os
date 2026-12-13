@@ -16,7 +16,7 @@ Both work from v1.7.1. From v1.8.0 laptops pair with a short code, and you can a
    The window shows a line such as `Open it from a phone or laptop on this network: http://192.168.1.20:8787`.
 2. On the phone, connect to the same Wi-Fi, open Chrome and type that address.
 3. The first time, type the one-time setup code shown in the server window, and choose an admin name and password.
-4. Add the page to your home screen (Chrome menu > Add to Home screen) so it opens like an app.
+4. Press **Install app** (or Chrome menu > Install app) so it opens like an app. For notifications on the phone, and the TripWire Android app, see [MOBILE-APP.md](MOBILE-APP.md). Notifications need the server on HTTPS.
 
 ## Option 2: run the Fleet Server on the phone
 
