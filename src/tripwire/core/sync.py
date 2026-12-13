@@ -235,6 +235,17 @@ class FleetSyncClient:
             body["location"] = location
         return body
 
+    def send_goodbye(self) -> bool:
+        """Tell the Fleet Server this agent is stopping, so the owner hears about it straight away."""
+        if not self.is_configured:
+            return False
+        try:
+            self._post_json("/api/agent/heartbeat", self._heartbeat_body({"agent_stopping": True}), timeout=5.0)
+            return True
+        except (urllib.error.URLError, TimeoutError, OSError, ValueError) as exc:
+            self.logger.info("Could not tell the Fleet Server that the agent is stopping: %s", exc)
+            return False
+
     def _take_location(self) -> dict[str, Any] | None:
         """A freshly read location to send, starting a background read when one is due."""
         if not self.settings.share_location:

@@ -177,6 +177,17 @@ class FleetDatabase:
                 );
 
                 CREATE INDEX IF NOT EXISTS idx_locations_device_time ON device_locations(device_id, recorded_at DESC);
+
+                CREATE TABLE IF NOT EXISTS push_subscriptions (
+                    endpoint TEXT PRIMARY KEY,
+                    user_id INTEGER NOT NULL,
+                    p256dh TEXT NOT NULL,
+                    auth TEXT NOT NULL,
+                    label TEXT,
+                    created_at TEXT NOT NULL,
+                    last_sent_at TEXT,
+                    FOREIGN KEY (user_id) REFERENCES users(id) ON DELETE CASCADE
+                );
                 """
             )
             # Columns added after v1.7; older databases get them here.
@@ -187,6 +198,8 @@ class FleetDatabase:
             self._add_column("devices", "allow_remote_alarm", "INTEGER NOT NULL DEFAULT 0")
             self._add_column("devices", "allow_location", "INTEGER NOT NULL DEFAULT 0")
             self._add_column("commands", "payload_json", "TEXT NOT NULL DEFAULT '{}'")
+            self._add_column("users", "notify_prefs_json", "TEXT NOT NULL DEFAULT '{}'")
+            self._add_column("devices", "offline_notified", "INTEGER NOT NULL DEFAULT 0")
             self._conn.commit()
 
     def _add_column(self, table: str, column: str, declaration: str) -> None:
@@ -342,7 +355,8 @@ class FleetDatabase:
                     allow_location = ?,
                     last_seen_at = ?,
                     last_ip = COALESCE(?, last_ip),
-                    status_json = ?
+                    status_json = ?,
+                    offline_notified = 0
                 WHERE device_id = ?
                 """,
                 (
@@ -359,6 +373,88 @@ class FleetDatabase:
                     device_id,
                 ),
             )
+            self._conn.commit()
+
+    # ---- Push notifications ----
+
+    def add_push_subscription(self, user_id: int, endpoint: str, p256dh: str, auth: str, label: str | None) -> None:
+        with self._lock:
+            self._conn.execute(
+                """
+                INSERT INTO push_subscriptions (endpoint, user_id, p256dh, auth, label, created_at)
+                VALUES (?, ?, ?, ?, ?, ?)
+                ON CONFLICT(endpoint) DO UPDATE SET user_id = excluded.user_id, p256dh = excluded.p256dh,
+                    auth = excluded.auth, label = excluded.label
+                """,
+                (endpoint, user_id, p256dh, auth, (label or "")[:80] or None, _iso()),
+            )
+            self._conn.commit()
+
+    def delete_push_subscription(self, endpoint: str, user_id: int | None = None) -> bool:
+        with self._lock:
+            if user_id is None:
+                cur = self._conn.execute("DELETE FROM push_subscriptions WHERE endpoint = ?", (endpoint,))
+            else:
+                cur = self._conn.execute("DELETE FROM push_subscriptions WHERE endpoint = ? AND user_id = ?",
+                                         (endpoint, user_id))
+            self._conn.commit()
+            return cur.rowcount > 0
+
+    def touch_push_subscription(self, endpoint: str) -> None:
+        with self._lock:
+            self._conn.execute("UPDATE push_subscriptions SET last_sent_at = ? WHERE endpoint = ?", (_iso(), endpoint))
+            self._conn.commit()
+
+    def push_subscriptions(self, user_id: int) -> list[dict[str, Any]]:
+        with self._lock:
+            rows = self._conn.execute(
+                "SELECT endpoint, p256dh, auth, label, created_at, last_sent_at FROM push_subscriptions WHERE user_id = ?",
+                (user_id,),
+            ).fetchall()
+        return [dict(row) for row in rows]
+
+    def get_notify_prefs(self, user_id: int) -> dict[str, bool]:
+        with self._lock:
+            row = self._conn.execute("SELECT notify_prefs_json FROM users WHERE id = ?", (user_id,)).fetchone()
+        try:
+            data = json.loads(row["notify_prefs_json"]) if row else {}
+        except (TypeError, ValueError):
+            data = {}
+        return {str(k): bool(v) for k, v in data.items()} if isinstance(data, dict) else {}
+
+    def set_notify_prefs(self, user_id: int, prefs: dict[str, bool]) -> None:
+        with self._lock:
+            self._conn.execute("UPDATE users SET notify_prefs_json = ? WHERE id = ?", (json.dumps(prefs), user_id))
+            self._conn.commit()
+
+    def push_users(self) -> list[tuple[int, dict[str, bool]]]:
+        """Admins with at least one phone signed up, and what they want to hear about."""
+        with self._lock:
+            rows = self._conn.execute(
+                "SELECT DISTINCT u.id, u.notify_prefs_json FROM users u JOIN push_subscriptions p ON p.user_id = u.id"
+            ).fetchall()
+        result = []
+        for row in rows:
+            try:
+                prefs = json.loads(row["notify_prefs_json"] or "{}")
+            except ValueError:
+                prefs = {}
+            result.append((row["id"], prefs if isinstance(prefs, dict) else {}))
+        return result
+
+    def devices_gone_quiet(self, minutes: int) -> list[dict[str, Any]]:
+        cutoff = _iso(datetime.now(timezone.utc) - timedelta(minutes=minutes))
+        with self._lock:
+            rows = self._conn.execute(
+                "SELECT device_id, name, last_seen_at FROM devices "
+                "WHERE last_seen_at IS NOT NULL AND last_seen_at < ? AND offline_notified = 0",
+                (cutoff,),
+            ).fetchall()
+        return [dict(row) for row in rows]
+
+    def set_offline_notified(self, device_id: str, value: bool) -> None:
+        with self._lock:
+            self._conn.execute("UPDATE devices SET offline_notified = ? WHERE device_id = ?", (1 if value else 0, device_id))
             self._conn.commit()
 
     def list_devices(self) -> list[dict[str, Any]]:

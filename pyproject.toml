@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "tripwire-os"
-version = "1.8.0"
+version = "1.9.0"
 description = "Modular laptop intrusion detection and physical boot hardening suite with external vault support."
 readme = "README.md"
 requires-python = ">=3.10"
@@ -21,6 +21,8 @@ Issues = "https://github.com/rauell1/tripwire-os/issues"
 [project.optional-dependencies]
 camera = ["opencv-python>=4.8"]
 preview = ["Pillow>=10"]
+# Push notifications from the Fleet Server to phones
+server = ["cryptography>=41"]
 dev = ["pytest>=7"]
 
 [project.scripts]
@@ -35,4 +37,4 @@ include-package-data = true
 where = ["src"]
 
 [tool.setuptools.package-data]
-tripwire = ["scripts/*.ps1", "scripts/*.cmd", "assets/*.png", "assets/*.ico"]
+tripwire = ["scripts/*.ps1", "scripts/*.cmd", "assets/*.png", "assets/*.ico", "server/static/*.png"]

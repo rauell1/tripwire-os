@@ -1,0 +1,6 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <color name="themeColor">#0B1020</color>
+    <color name="navigationColor">#0B1020</color>
+    <color name="navigationDividerColor">#1E293B</color>
+</resources>

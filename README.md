@@ -86,6 +86,8 @@ python -m venv .venv
 python -m pip install -e .
 # Optional webcam capture and JPEG preview support:
 python -m pip install -e ".[camera,preview]"
+# Phone notifications from the Fleet Server:
+python -m pip install -e ".[server]"
 tripwire init
 tripwire status
 tripwire gui
@@ -129,6 +131,8 @@ tripwire server pair --url "https://tripwire.example.com" --code K7QX-M2PW --all
 **Two-step sign-in:** press **Security** in the Fleet Console to ask for a 6-digit code from an authenticator app as well as the password. You get 10 one-time recovery codes. If both the phone and the codes are lost, run `tripwire server reset-2fa --username NAME` on the server computer.
 
 **Alarm, message and find my laptop:** **Alarm** plays a loud sound and **Message** shows a full screen message such as a phone number to call, for up to 5 minutes. **Locate** asks a laptop where it is right now (Windows location services, or an approximate place from its internet connection) and **History** shows where it has been, with a map link. Each laptop must allow these itself (`server.allow_remote_alarm` and `server.share_location`, both off by default), and alarm and message ask for the admin password.
+
+**Phone app and notifications:** the Fleet Console installs as an app on Android and iPhone, and your phone gets a notification for a wrong password (with the photo), a sign in right after a wrong password, a USB drive plugged in while locked, or a laptop that stopped reporting. Each release also has an Android app, `TripWireOS-<version>-android.apk`. The server needs HTTPS and `python -m pip install cryptography`; give it the app's key with `--android-app-fingerprint`. See [docs/MOBILE-APP.md](docs/MOBILE-APP.md).
 
 **Server on your phone or a home PC:** see [docs/PHONE.md](docs/PHONE.md). The Fleet Console fits a phone screen, the server runs on Android with Termux, and laptops connect over your home network with `--allow-insecure-http` (or over HTTPS with your own certificate and `--ca-file`). In the app, **Storage > Paste connect command** and **Test connection** fill in and check the settings for you.
 

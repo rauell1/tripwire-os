@@ -93,6 +93,9 @@ def build_parser() -> argparse.ArgumentParser:
     srv_start.add_argument("--tls-key", default=None, help="TLS private key file (PEM) for --tls-cert.")
     srv_start.add_argument("--allow-insecure-http", action="store_true",
                            help="Allow plain HTTP on a non-local address (only on a network you fully trust).")
+    srv_start.add_argument("--android-app-fingerprint", action="append", default=[],
+                           help="SHA-256 signing fingerprint of your TripWire Android app, so it opens full screen "
+                                "(shown by the 'Build Android app' workflow). Repeat for more than one.")
 
     srv_connect = server_sub.add_parser("connect", help="Configure this laptop to sync events/images to a Fleet Server.")
     srv_connect.add_argument("--url", required=True, help="Fleet Server base URL (e.g. https://tripwire.company.com).")
@@ -354,6 +357,10 @@ def _run_agent(args: argparse.Namespace, config: AppConfig) -> int:
                         heartbeat(engine, [], running=False)
                     except OSError:
                         pass
+                    if sync_client is not None:
+                        sync_client.send_goodbye()
+                    if phone_alerts is not None:
+                        phone_alerts.stop()
         except KeyboardInterrupt:
             logger.info("Interrupted by user.")
         return 0
@@ -559,7 +566,8 @@ def _run_server(args: argparse.Namespace, config_path: Path) -> int:
         data_dir = Path(args.data_dir).expanduser() if args.data_dir else (default_state_dir() / "fleet-server")
         try:
             run_fleet_server(host=args.host, port=args.port, data_dir=data_dir, secure_cookies=args.secure_cookies,
-                             tls_cert=args.tls_cert, tls_key=args.tls_key, allow_insecure_http=args.allow_insecure_http)
+                             tls_cert=args.tls_cert, tls_key=args.tls_key, allow_insecure_http=args.allow_insecure_http,
+                             android_fingerprints=args.android_app_fingerprint)
         except ValueError as exc:
             print(str(exc), file=sys.stderr)
             return 2

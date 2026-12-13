@@ -1,0 +1,60 @@
+plugins {
+    id "com.android.application"
+}
+
+def host = project.property("tripwireHost").toString().trim()
+if (!(host ==~ /^[A-Za-z0-9.-]+$/)) {
+    throw new GradleException("tripwireHost must be a plain host name such as tripwire.example.com, not '${host}'. The app needs the server on the normal https port 443.")
+}
+def site = "https://${host}"
+
+// Release signing comes from environment variables so no key is ever kept in the repository.
+def keystorePath = System.getenv("TRIPWIRE_KEYSTORE")
+
+android {
+    namespace "io.github.rauell1.tripwire"
+    compileSdk 35
+
+    defaultConfig {
+        applicationId "io.github.rauell1.tripwire"
+        minSdk 21
+        targetSdk 35
+        versionCode project.property("appVersionCode").toString().toInteger()
+        versionName project.property("appVersionName").toString()
+
+        resValue "string", "hostName", host
+        resValue "string", "launchUrl", "${site}/?source=app"
+        resValue "string", "assetStatements",
+            '[{"relation": ["delegate_permission/common.handle_all_urls"], ' +
+            '"target": {"namespace": "web", "site": "' + site + '"}}]'
+    }
+
+    signingConfigs {
+        release {
+            if (keystorePath) {
+                storeFile file(keystorePath)
+                storePassword System.getenv("TRIPWIRE_KEYSTORE_PASSWORD")
+                keyAlias System.getenv("TRIPWIRE_KEY_ALIAS") ?: "tripwire"
+                keyPassword System.getenv("TRIPWIRE_KEY_PASSWORD") ?: System.getenv("TRIPWIRE_KEYSTORE_PASSWORD")
+            }
+        }
+    }
+
+    buildTypes {
+        release {
+            minifyEnabled false
+            if (keystorePath) {
+                signingConfig signingConfigs.release
+            }
+        }
+    }
+
+    compileOptions {
+        sourceCompatibility JavaVersion.VERSION_17
+        targetCompatibility JavaVersion.VERSION_17
+    }
+}
+
+dependencies {
+    implementation "com.google.androidbrowserhelper:androidbrowserhelper:2.5.0"
+}
