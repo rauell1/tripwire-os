@@ -598,7 +598,7 @@ class _FleetRequestHandler(BaseHTTPRequestHandler):
 
         # ---- Admin Device Management & Remote Commands ----
         if path == "/api/devices/enroll":
-            if not self._require_admin():
+            if not self._require_admin_role():
                 return
             try:
                 enrolled = self.server.db.enroll_device(str(body.get("name", "")))
@@ -610,7 +610,7 @@ class _FleetRequestHandler(BaseHTTPRequestHandler):
             return
 
         if path.startswith("/api/devices/") and path.endswith("/pair"):
-            if not self._require_admin():
+            if not self._require_admin_role():
                 return
             device_id = urllib.parse.unquote(path[len("/api/devices/"):-len("/pair")])
             if not self.server.db.get_device(device_id):
@@ -620,7 +620,7 @@ class _FleetRequestHandler(BaseHTTPRequestHandler):
             return
 
         if path.startswith("/api/devices/") and path.endswith("/command"):
-            user = self._require_admin()
+            user = self._require_admin_role()
             if not user:
                 return
             device_id = urllib.parse.unquote(path[len("/api/devices/"):-len("/command")])
@@ -672,7 +672,7 @@ class _FleetRequestHandler(BaseHTTPRequestHandler):
             return
 
         if path.startswith("/api/devices/") and path.endswith("/lock"):
-            user = self._require_admin()
+            user = self._require_admin_role()
             if not user:
                 return
             device_id = urllib.parse.unquote(path[len("/api/devices/"):-len("/lock")])
@@ -783,7 +783,7 @@ class _FleetRequestHandler(BaseHTTPRequestHandler):
             self.server.db.update_device_lost_mode(
                 device["device_id"],
                 active=bool(body.get("lost_mode_active", False)),
-                allow_lost_mode=bool(body.get("allow_lost_mode", body.get("allow_remote_alarm", False))),
+                allow_lost_mode=bool(body.get("allow_lost_mode", False)),
             )
             if isinstance(body.get("location"), dict):
                 self.server.db.record_location(device["device_id"], body["location"], seen_from_ip=self._client())

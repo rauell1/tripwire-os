@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import logging
+import os
 import threading
 import time
 from dataclasses import dataclass, field
@@ -15,7 +16,9 @@ from ..models import TripWireEvent
 from ..storage.vault import VaultStorage
 from .camera import CameraCapture
 from .cooldown import CooldownGate
+from .lockscreen import restore_lockscreen, restore_pending
 from .lost_mode import (
+    LostModeState,
     activate_lost_mode,
     is_lost_mode_active,
     is_lost_mode_ui_running,
@@ -27,6 +30,11 @@ from .remote_alert import launch_remote_alert
 from .remote_lock import lock_workstation
 from .sync import FleetSyncClient
 from .usb_guard import extract_mount_path, is_trusted_usb, scan_mount_for_suspicious_files
+
+
+DEADMAN_GRACE_SECONDS = 15 * 60
+ALARM_RELAUNCH_SECONDS = 30
+LOCKSCREEN_RETRY_SECONDS = 5 * 60
 
 
 @dataclass(slots=True)
@@ -77,6 +85,7 @@ class TripWireEngine:
         phone_alerts: object | None = None,
         lock_fn: Callable[[], tuple[bool, str]] = lock_workstation,
         alert_fn: Callable[..., tuple[bool, str]] = launch_remote_alert,
+        manage_lock_screen: bool = False,
     ) -> None:
         self.config = config
         self.monitors = list(monitors)
@@ -100,7 +109,13 @@ class TripWireEngine:
         self.phone_alerts = phone_alerts
         self._lock_fn = lock_fn
         self._alert_fn = alert_fn
+        # Only the real agent touches the lock screen picture; tests and dry runs never do.
+        self._manage_lock_screen = manage_lock_screen
         self.screen_locked = False
+        self._started_clock = time.monotonic()
+        self._last_alarm_launch: float | None = None
+        self._next_lockscreen_check = 0.0
+        self._lockscreen_thread: threading.Thread | None = None
 
     def poll_once(self) -> tuple[list[TripWireEvent], list[str]]:
         """Poll each detector independently; one failed adapter won't stop others."""
@@ -126,6 +141,7 @@ class TripWireEngine:
         if not self.dry_run:
             self._flush_due_failed_login_burst()
             self._enforce_lost_mode()
+            self._heal_lock_screen()
             if self.sync_client is not None and self.sync_client.is_configured:
                 self.sync_client.maybe_sync(
                     resolve_capture=getattr(self.storage, "resolve_capture", None),
@@ -142,11 +158,14 @@ class TripWireEngine:
         raw = getattr(self.storage, "state_dir", None)
         return Path(raw) if raw is not None else None
 
-    def _engage_offline_lost_mode(self, reason_tag: str) -> None:
+    def _engage_offline_lost_mode(self, reason_tag: str) -> bool:
         state_dir = self._state_dir()
         if state_dir is None or is_lost_mode_active(state_dir):
-            return
+            return False
         lm = self.config.lost_mode
+        if not lm.owner_unlock_pin_hash:
+            self.logger.warning("Lost Mode was not switched on (%s): set an owner PIN first with 'tripwire lost-mode set-pin'.", reason_tag)
+            return False
         state = activate_lost_mode(
             state_dir,
             message=lm.default_message,
@@ -154,21 +173,19 @@ class TripWireEngine:
             triggered_by=reason_tag,
             unlock_pin_hash=lm.owner_unlock_pin_hash,
             lock_workstation=True,
-            update_lockscreen=(self._lock_fn is lock_workstation),
+            update_lockscreen=lm.change_lock_screen and self._manage_lock_screen,
         )
         try:
             self._lock_fn()
         except Exception:
             pass
-        try:
-            self._alert_fn(state.message, sound=state.sound, seconds=300, persistent=True, state_dir=state_dir)
-        except Exception:
-            pass
+        self._launch_lost_mode_window(state, state_dir)
         self._record_remote_audit_event(TripWireEvent(
             event_type="LOST_MODE_ACTIVATED",
             source="TripWire offline lost-mode trigger",
             details={"triggered_by": reason_tag},
         ))
+        return True
 
     def _enforce_lost_mode(self) -> None:
         """Keep the full-screen Lost Mode window alive across reboots and kills, and check offline dead-man switch."""
@@ -176,16 +193,52 @@ class TripWireEngine:
         if state_dir is None:
             return
         deadman_days = self.config.lost_mode.offline_deadman_days
-        if deadman_days > 0 and not is_lost_mode_active(state_dir):
+        # Give a laptop that was simply switched off time to reach the server first.
+        had_time_to_sync = self.sync_client is None or time.monotonic() - self._started_clock >= DEADMAN_GRACE_SECONDS
+        if deadman_days > 0 and had_time_to_sync and not is_lost_mode_active(state_dir):
             elapsed = offline_days_since_sync(state_dir)
             if elapsed is not None and elapsed >= deadman_days:
                 self._engage_offline_lost_mode(f"offline:deadman_{deadman_days}d")
         state = load_lost_mode(state_dir)
         if state is not None and not is_lost_mode_ui_running(state_dir):
+            self._launch_lost_mode_window(state, state_dir)
+
+    def _launch_lost_mode_window(self, state: LostModeState, state_dir: Path) -> None:
+        now = time.monotonic()
+        if self._last_alarm_launch is not None and now - self._last_alarm_launch < ALARM_RELAUNCH_SECONDS:
+            return  # the last one is still starting
+        self._last_alarm_launch = now
+        try:
+            self._alert_fn(state.message, sound=state.sound, seconds=300, persistent=True, state_dir=state_dir)
+        except Exception as exc:
+            self.logger.warning("The Lost Mode window did not start: %s", exc)
+
+    def _heal_lock_screen(self) -> None:
+        """Take away a red Lost Mode picture that was left behind: once at start, then while one is pending."""
+        state_dir = self._state_dir()
+        if state_dir is None or os.name != "nt" or not self._manage_lock_screen:
+            return
+        now = time.monotonic()
+        first = self._next_lockscreen_check == 0.0
+        if now < self._next_lockscreen_check or (self._lockscreen_thread is not None and self._lockscreen_thread.is_alive()):
+            return
+        self._next_lockscreen_check = now + LOCKSCREEN_RETRY_SECONDS
+        if not first and not restore_pending(state_dir):
+            return
+
+        def wanted() -> bool:
+            return self.config.lost_mode.change_lock_screen and is_lost_mode_active(state_dir)
+
+        def run() -> None:
             try:
-                self._alert_fn(state.message, sound=state.sound, seconds=300, persistent=True, state_dir=state_dir)
+                ok, message = restore_lockscreen(state_dir, unless=wanted)
             except Exception as exc:
-                self.logger.debug("Lost Mode relaunch failed: %s", exc)
+                ok, message = False, str(exc)
+            self.logger.info("Lock screen check: %s", message)
+
+        # PowerShell can take many seconds at sign-in; watching must not wait for it.
+        self._lockscreen_thread = threading.Thread(target=run, name="tripwire-lockscreen", daemon=True)
+        self._lockscreen_thread.start()
 
     def _apply_remote_policy(self, policy: dict) -> bool:
         """Apply safe Fleet Console policy overrides when allow_policy_push is enabled."""
@@ -457,12 +510,13 @@ class TripWireEngine:
                     self.screen_locked = True
             if (
                 self.config.lost_mode.trigger_on_untrusted_usb
+                and guard.trusted_devices  # with an empty list every drive would count as untrusted
                 and not trusted
                 and not self.dry_run
                 and event.timestamp >= self.started_at
             ):
-                self._engage_offline_lost_mode("offline:untrusted_usb")
-                event.risk_flags.append("lost_mode_triggered")
+                if self._engage_offline_lost_mode("offline:untrusted_usb"):
+                    event.risk_flags.append("lost_mode_triggered")
         user_key = (event.username or "").casefold()
         threshold = event.timestamp - timedelta(seconds=self.config.agent.correlation_window_seconds)
         # Discard stale failures so this context stays small and predictable.
@@ -473,8 +527,8 @@ class TripWireEngine:
                 self._failed_login_count += 1
                 threshold = self.config.lost_mode.failed_login_threshold
                 if threshold > 0 and self._failed_login_count >= threshold:
-                    self._engage_offline_lost_mode(f"offline:failed_logins_{self._failed_login_count}")
-                    event.risk_flags.append("lost_mode_triggered")
+                    if self._engage_offline_lost_mode(f"offline:failed_logins_{self._failed_login_count}"):
+                        event.risk_flags.append("lost_mode_triggered")
         elif event_type in {"LOGIN_SUCCEEDED", "SESSION_UNLOCKED"}:
             self._failed_login_count = 0
             matching = self._recent_failures.get(user_key) if user_key else None

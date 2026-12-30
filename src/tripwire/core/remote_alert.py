@@ -153,12 +153,14 @@ def run_remote_alert(
     """Show the full-screen note (and sound). In persistent Lost Mode it cannot be closed without phone clearance or Owner PIN."""
     import tkinter as tk
     from ..config import default_state_dir
-    from .lost_mode import clear_ui_pid, load_lost_mode, verify_and_clear_lost_mode, write_ui_pid
+    from .lost_mode import clear_ui_pid, is_lost_mode_ui_running, load_lost_mode, verify_and_clear_lost_mode, write_ui_pid
 
     resolved_state = Path(state_dir).expanduser() if state_dir else default_state_dir()
     lost_state = load_lost_mode(resolved_state) if persistent else None
-    if persistent and lost_state is None:
+    if persistent and (lost_state is None or is_lost_mode_ui_running(resolved_state)):
         return 0
+    if persistent:
+        write_ui_pid(resolved_state)
 
     seconds = max(5, min(int(seconds), MAX_SECONDS))
     root = tk.Tk()
@@ -169,8 +171,6 @@ def run_remote_alert(
         root.attributes("-fullscreen", True)
     except tk.TclError:
         root.geometry(f"{root.winfo_screenwidth()}x{root.winfo_screenheight()}+0+0")
-    if persistent:
-        write_ui_pid(resolved_state)
 
     player = _Sound()
     if sound:
@@ -241,6 +241,10 @@ def run_remote_alert(
             if load_lost_mode(resolved_state) is None:
                 close()
                 return
+            try:
+                write_ui_pid(resolved_state)
+            except OSError:
+                pass
             root.attributes("-topmost", True)
             root.lift()
             if root.focus_get() is None:

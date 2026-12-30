@@ -117,12 +117,15 @@ class GeofenceSettings:
 
 @dataclass(slots=True)
 class LostModeSettings:
-    # Offline intrusion triggers that engage Persistent Lost Mode even with no internet.
+    # Offline triggers that engage Lost Mode even with no internet. All are off by default and
+    # need the owner unlock PIN, or an offline laptop would have no way out.
     failed_login_threshold: int = 0
     trigger_on_untrusted_usb: bool = False
     offline_deadman_days: int = 0
     # Salted scrypt hash of the owner's offline unlock PIN (never stored in plaintext).
     owner_unlock_pin_hash: str | None = None
+    # Also replace the Windows lock screen picture while Lost Mode is on.
+    change_lock_screen: bool = False
     default_message: str = "This laptop has been reported lost or stolen. Please return it to its owner."
 
 
@@ -311,6 +314,7 @@ class AppConfig:
                             ("usb_guard.scan_suspicious_files", self.usb_guard.scan_suspicious_files),
                             ("geofence.enabled", self.geofence.enabled),
                             ("lost_mode.trigger_on_untrusted_usb", self.lost_mode.trigger_on_untrusted_usb),
+                            ("lost_mode.change_lock_screen", self.lost_mode.change_lock_screen),
                             ("phone_alerts.enabled", self.phone_alerts.enabled),
                             ("phone_alerts.include_photo", self.phone_alerts.include_photo)):
             if not isinstance(value, bool):

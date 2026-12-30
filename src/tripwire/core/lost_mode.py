@@ -7,7 +7,7 @@ import hmac
 import json
 import os
 import secrets
-import signal
+import time
 from dataclasses import asdict, dataclass
 from datetime import datetime, timezone
 from pathlib import Path
@@ -16,6 +16,8 @@ from typing import Any
 LOST_MODE_FILE = "lost-mode.json"
 LOST_MODE_PID_FILE = "lost-mode-ui.pid"
 LAST_SYNC_FILE = "last-server-sync.txt"
+# The window touches its file every second; an older file is from before a restart.
+UI_FRESH_SECONDS = 30
 
 
 def _utc_now_iso() -> str:
@@ -147,15 +149,22 @@ def activate_lost_mode(
 
 
 def clear_lost_mode(state_dir: str | Path, *, update_lockscreen: bool = False) -> bool:
-    """Disable Persistent Lost Mode and terminate any running Lost Mode UI process."""
+    """Turn Lost Mode off. The window checks the state every second and closes itself.
+
+    A process is never killed by number: after a restart it could be another program's.
+    """
     path = lost_mode_path(state_dir)
     existed = path.exists()
     path.unlink(missing_ok=True)
-    _terminate_ui_pid(state_dir)
+    lost_mode_pid_path(state_dir).unlink(missing_ok=True)
+    if existed and (Path(state_dir).expanduser() / LAST_SYNC_FILE).is_file():
+        # Start the offline countdown again, or it would switch Lost Mode straight back on.
+        record_last_server_sync(state_dir)
     if update_lockscreen:
         try:
-            from .lockscreen import restore_lockscreen
-            restore_lockscreen(state_dir)
+            from .lockscreen import restore_lockscreen, restore_pending
+            if restore_pending(state_dir):
+                restore_lockscreen(state_dir)
         except Exception:
             pass
     return existed
@@ -222,27 +231,12 @@ def is_lost_mode_ui_running(state_dir: str | Path) -> bool:
     if not path.is_file():
         return False
     try:
+        if time.time() - path.stat().st_mtime > UI_FRESH_SECONDS:
+            return False
         pid = int(path.read_text(encoding="utf-8").strip())
     except (OSError, ValueError):
         return False
     return is_pid_alive(pid)
-
-
-def _terminate_ui_pid(state_dir: str | Path) -> None:
-    path = lost_mode_pid_path(state_dir)
-    if not path.is_file():
-        return
-    try:
-        pid = int(path.read_text(encoding="utf-8").strip())
-    except (OSError, ValueError):
-        path.unlink(missing_ok=True)
-        return
-    if pid > 0 and pid != os.getpid() and is_pid_alive(pid):
-        try:
-            os.kill(pid, signal.SIGTERM)
-        except OSError:
-            pass
-    path.unlink(missing_ok=True)
 
 
 def record_last_server_sync(state_dir: str | Path) -> None:

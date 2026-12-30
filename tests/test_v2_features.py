@@ -146,6 +146,8 @@ class FleetRolesPoliciesAndBackupTests(unittest.TestCase):
         self.assertEqual(code, 200)
         code, _ = viewer("POST", "/api/backup", {})
         self.assertEqual(code, 403)
+        for path in ("/api/devices/enroll", "/api/devices/x/pair", "/api/devices/x/command", "/api/devices/x/lock"):
+            self.assertEqual(viewer("POST", path, {"name": "x", "type": "LOST_MODE_ON", "password": "ViewerPassword123"})[0], 403, path)
         code, _ = viewer("PUT", "/api/policies/Engineering", {"settings": {}})
         self.assertEqual(code, 403)
 

@@ -1,16 +1,20 @@
 from __future__ import annotations
 
 import json
+import os
 import tempfile
 import threading
+import types
 import unittest
 import urllib.error
 import urllib.request
 from datetime import datetime, timedelta, timezone
 from http.cookiejar import CookieJar
 from pathlib import Path
+from unittest import mock
 
 from tripwire.config import AppConfig, LostModeSettings, ServerSettings, StorageSettings, UsbGuardSettings
+from tripwire.core import lockscreen
 from tripwire.core.engine import TripWireEngine
 from tripwire.core.lost_mode import (
     LAST_SYNC_FILE,
@@ -179,6 +183,135 @@ class PersistentLostModeTests(unittest.TestCase):
                 server.server_close()
                 server.db.close()
                 thread.join(timeout=3)
+
+
+
+class LostModeSafetyTests(unittest.TestCase):
+    """Lost Mode must never switch itself on by accident."""
+
+    def _engine(self, state_dir: Path, **lost):
+        cfg = AppConfig(storage=StorageSettings(mode="local", minimum_free_mb=0), lost_mode=LostModeSettings(**lost))
+        return TripWireEngine(cfg, [], VaultStorage(cfg.storage, state_dir=state_dir),
+                              lock_fn=lambda: (True, "Locked"), alert_fn=lambda *a, **k: (True, "Launched"))
+
+    def test_wrong_passwords_do_nothing_by_default(self):
+        with tempfile.TemporaryDirectory() as directory:
+            engine = self._engine(Path(directory))
+            for _ in range(20):
+                engine.process_event(TripWireEvent("LOGIN_FAILED", username="owner"))
+            self.assertFalse(is_lost_mode_active(directory))
+
+    def test_offline_triggers_need_an_owner_pin(self):
+        with tempfile.TemporaryDirectory() as directory:
+            engine = self._engine(Path(directory), failed_login_threshold=2)
+            events = [TripWireEvent("LOGIN_FAILED", username="owner") for _ in range(4)]
+            for event in events:
+                engine.process_event(event)
+            self.assertFalse(is_lost_mode_active(directory))
+            self.assertNotIn("lost_mode_triggered", events[-1].risk_flags)
+
+    def test_laptop_that_was_switched_off_gets_time_to_sync_first(self):
+        with tempfile.TemporaryDirectory() as directory:
+            engine = self._engine(Path(directory), offline_deadman_days=7, owner_unlock_pin_hash=hash_unlock_pin("4321"))
+            engine.sync_client = mock.Mock(state_dir=Path(directory), is_configured=False)
+            stale = (datetime.now(timezone.utc) - timedelta(days=9)).isoformat()
+            (Path(directory) / LAST_SYNC_FILE).write_text(stale, encoding="utf-8")
+            engine._enforce_lost_mode()
+            self.assertFalse(is_lost_mode_active(directory))
+            engine._started_clock -= 3600
+            engine._enforce_lost_mode()
+            self.assertTrue(is_lost_mode_active(directory))
+            # Clearing it starts the countdown again instead of re-engaging at once.
+            self.assertTrue(verify_and_clear_lost_mode(directory, "4321"))
+            engine._enforce_lost_mode()
+            self.assertFalse(is_lost_mode_active(directory))
+
+    def test_remote_alarm_consent_is_not_lost_mode_consent(self):
+        with tempfile.TemporaryDirectory() as directory:
+            client = FleetSyncClient(ServerSettings(allow_remote_alarm=True), state_dir=Path(directory),
+                                     lock_fn=lambda: (True, ""), alert_fn=lambda *a, **k: (True, ""))
+            client._post_json = mock.Mock(return_value={})
+            self.assertFalse(client._heartbeat_body(None)["allow_lost_mode"])
+            client._handle_command({"command_id": "1", "command_type": "LOST_MODE_ON", "payload": {}}, record_audit_event=None)
+            self.assertFalse(is_lost_mode_active(directory))
+            self.assertEqual(client._post_json.call_args[0][1]["status"], "denied")
+
+
+class LockScreenRestoreTests(unittest.TestCase):
+    """A pretend Windows lock screen: the real one is never touched."""
+
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.dir = Path(tmp.name)
+        self.mine = self.dir / "holiday.jpg"
+        self.standard = self.dir / "screen" / "img100.jpg"
+        self.standard.parent.mkdir()
+        for picture in (self.mine, self.standard):
+            picture.write_bytes(b"x")
+        self.shown: str | None = str(self.mine)
+        self.works = True
+        fake_os = types.SimpleNamespace(name="nt", path=os.path, replace=os.replace)
+        for name, value in (("os", fake_os), ("_get_windows_lockscreen_path", lambda: self.shown),
+                            ("_set_windows_lockscreen_image", self._set), ("WINDOWS_DEFAULT_LOCKSCREEN", self.standard),
+                            ("generate_lost_mode_banner", lambda path, message: path.write_bytes(b"red"))):
+            patcher = mock.patch.object(lockscreen, name, value)
+            patcher.start()
+            self.addCleanup(patcher.stop)
+
+    def _set(self, path):
+        if self.works:
+            self.shown = str(path)
+        return self.works, "ok" if self.works else "refused"
+
+    def _apply(self):
+        self.assertTrue(lockscreen.apply_lost_mode_lockscreen(self.dir, "x")[0])
+        self.assertIn(lockscreen.BANNER_FILE, self.shown)
+
+    def test_own_picture_comes_back(self):
+        self._apply()
+        self._apply()  # a second time must not overwrite the backup with the red picture
+        self.assertTrue(lockscreen.restore_lockscreen(self.dir)[0])
+        self.assertEqual(self.shown, str(self.mine))
+        self.assertFalse(lockscreen.restore_pending(self.dir))
+
+    def test_failed_restore_is_kept_for_a_later_try(self):
+        self._apply()
+        self.works = False
+        self.assertFalse(lockscreen.restore_lockscreen(self.dir)[0])
+        self.assertTrue(lockscreen.restore_pending(self.dir))
+        self.works = True
+        self.assertTrue(lockscreen.restore_lockscreen(self.dir)[0])
+        self.assertEqual(self.shown, str(self.mine))
+
+    def test_red_picture_without_a_backup_is_replaced(self):
+        self.shown = r"C:\Users\me\AppData\Local\Temp\tmp1\lost-mode-lockscreen.png"
+        self.assertTrue(lockscreen.restore_lockscreen(self.dir)[0])
+        self.assertEqual(self.shown, str(self.standard))
+
+    def test_missing_original_falls_back_to_a_windows_picture(self):
+        self._apply()
+        self.mine.unlink()
+        self.assertTrue(lockscreen.restore_lockscreen(self.dir)[0])
+        self.assertEqual(self.shown, str(self.standard))
+
+    def test_other_pictures_are_left_alone(self):
+        lockscreen.restore_lockscreen(self.dir)
+        self.assertEqual(self.shown, str(self.mine))
+        self._apply()
+        self.shown = "new-choice.jpg"
+        lockscreen.restore_lockscreen(self.dir)
+        self.assertEqual(self.shown, "new-choice.jpg")
+
+    def test_active_lost_mode_keeps_the_red_picture(self):
+        self._apply()
+        self.assertFalse(lockscreen.restore_lockscreen(self.dir, unless=lambda: True)[0])
+        self.assertIn(lockscreen.BANNER_FILE, self.shown)
+
+    def test_unreadable_lock_screen_is_not_changed(self):
+        self.shown = None
+        self.assertFalse(lockscreen.apply_lost_mode_lockscreen(self.dir, "x")[0])
+        self.assertIsNone(self.shown)
 
 
 if __name__ == "__main__":

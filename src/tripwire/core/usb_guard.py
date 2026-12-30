@@ -8,7 +8,7 @@ from typing import Any
 SUSPICIOUS_EXTENSIONS = frozenset({
     ".ps1", ".bat", ".cmd", ".vbs", ".vbe", ".js", ".jse", ".hta", ".exe", ".scr", ".pif", ".msi", ".sh",
 })
-SUSPICIOUS_FILENAMES = frozenset({"autorun.inf", "desktop.ini"})
+SUSPICIOUS_FILENAMES = frozenset({"autorun.inf"})
 
 
 def _candidate_tokens(details: dict[str, Any]) -> list[str]:

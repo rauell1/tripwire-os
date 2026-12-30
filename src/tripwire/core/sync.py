@@ -118,6 +118,7 @@ class FleetSyncClient:
         *,
         logger: logging.Logger | None = None,
         lock_fn: Callable[[], tuple[bool, str]] = lock_workstation,
+        change_lock_screen: bool = False,
         clock: Callable[[], float] = time.monotonic,
         alert_fn: Callable[..., tuple[bool, str]] | None = None,
         locate_fn: Callable[[], dict[str, Any]] | None = None,
@@ -127,6 +128,7 @@ class FleetSyncClient:
         self.queue_path = self.state_dir / "sync-queue.jsonl"
         self.logger = logger or logging.getLogger("tripwire.agent")
         self._lock_fn = lock_fn
+        self.change_lock_screen = change_lock_screen
         self._clock = clock
         self._file_lock = threading.Lock()
         self._last_sync_monotonic: float = 0.0
@@ -228,7 +230,7 @@ class FleetSyncClient:
             "agent_version": __version__,
             "allow_remote_lock": bool(self.settings.allow_remote_lock),
             "allow_remote_alarm": bool(self.settings.allow_remote_alarm),
-            "allow_lost_mode": bool(self.settings.allow_lost_mode or self.settings.allow_remote_alarm),
+            "allow_lost_mode": bool(self.settings.allow_lost_mode),
             "allow_location": bool(self.settings.share_location),
             "policy_version": int(self.settings.policy_version),
             "lost_mode_active": self._lost_mode_is_active(),
@@ -562,17 +564,17 @@ class FleetSyncClient:
             from .lost_mode import activate_lost_mode, clear_lost_mode
 
             payload = cmd.get("payload") if isinstance(cmd.get("payload"), dict) else {}
-            use_lockscreen = self._lock_fn is lock_workstation
+            real_desktop = self._lock_fn is lock_workstation
             if command_type == "LOST_MODE_OFF":
-                existed = clear_lost_mode(self.state_dir, update_lockscreen=use_lockscreen)
+                existed = clear_lost_mode(self.state_dir, update_lockscreen=real_desktop)
                 status = "completed"
                 message = "Persistent Lost Mode cleared." if existed else "Lost Mode was already off."
                 audit_type = "LOST_MODE_CLEARED"
             else:
-                allowed = bool(self.settings.allow_lost_mode or self.settings.allow_remote_alarm)
+                allowed = bool(self.settings.allow_lost_mode)
                 if not allowed:
                     status = "denied"
-                    message = "Persistent Lost Mode is disabled on this laptop (server.allow_lost_mode is false)."
+                    message = "Lost Mode is turned off on this laptop. Run 'tripwire lost-mode allow' on it first."
                     audit_type = "LOST_MODE_DENIED"
                 else:
                     msg_text = str(payload.get("message") or "").strip()
@@ -586,7 +588,7 @@ class FleetSyncClient:
                         triggered_by=f"remote:{issued_by}",
                         unlock_pin_hash=pin_hash,
                         lock_workstation=want_lock,
-                        update_lockscreen=use_lockscreen,
+                        update_lockscreen=real_desktop and self.change_lock_screen,
                     )
                     if want_lock and self.settings.allow_remote_lock:
                         try:

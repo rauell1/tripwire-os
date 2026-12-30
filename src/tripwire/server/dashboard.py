@@ -619,6 +619,7 @@ async function loadDevices() {
       <td><div class="allow-list">
         <span class="badge ${d.allow_remote_lock ? 'online' : ''}">Lock ${d.allow_remote_lock ? 'on' : 'off'}</span>
         <span class="badge ${d.allow_remote_alarm ? 'online' : ''}">Alarm ${d.allow_remote_alarm ? 'on' : 'off'}</span>
+        <span class="badge ${d.allow_lost_mode ? 'online' : ''}">Lost Mode ${d.allow_lost_mode ? 'on' : 'off'}</span>
         <span class="badge ${d.allow_location ? 'online' : ''}">Find ${d.allow_location ? 'on' : 'off'}</span>
       </div></td>
       <td class="row-actions">
@@ -993,8 +994,12 @@ async function savePrefs() {
 }
 
 let focusDevice = new URLSearchParams(location.search).get('device');
+let focusAction = new URLSearchParams(location.search).get('action');
 function openFromNotification(url) {
-  try { focusDevice = new URL(url, location.origin).searchParams.get('device'); } catch (e) { focusDevice = null; }
+  try {
+    const params = new URL(url, location.origin).searchParams;
+    focusDevice = params.get('device'); focusAction = params.get('action');
+  } catch (e) { focusDevice = null; focusAction = null; }
   refreshAll();
 }
 function applyFocus() {
@@ -1007,7 +1012,11 @@ function applyFocus() {
     row.scrollIntoView({ behavior: 'smooth', block: 'center' });
     setTimeout(() => row.classList.remove('focus-row'), 4000);
   }
-  focusDevice = null;
+  // The Lock and Alarm buttons on a notification open the same form as here; it still asks for the password.
+  const type = { lock: 'LOCK_WORKSTATION', alarm: 'SOUND_ALARM' }[focusAction];
+  const device = devicesCache.find(d => d.device_id === focusDevice);
+  if (type && device) openCommandModal(type, device.device_id, device.name);
+  focusDevice = null; focusAction = null;
   if (location.search) history.replaceState(null, '', '/');
 }
 

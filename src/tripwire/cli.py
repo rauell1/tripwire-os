@@ -177,7 +177,12 @@ def build_parser() -> argparse.ArgumentParser:
     lm_pin = lm_sub.add_parser("set-pin", help="Set the owner offline unlock PIN (stored as a salted scrypt hash).")
     lm_pin.add_argument("--pin", required=True, help="PIN or passphrase (4+ characters).")
     lm_clear = lm_sub.add_parser("clear", help="Clear Persistent Lost Mode offline using the Owner Unlock PIN.")
-    lm_clear.add_argument("--pin", required=True, help="Owner Unlock PIN.")
+    lm_clear.add_argument("--pin", default="", help="Owner Unlock PIN (not needed when Lost Mode is already off).")
+    lm_allow = lm_sub.add_parser("allow", help="Let the Fleet Console switch Lost Mode on for this laptop.")
+    lm_allow.add_argument("--lock-screen", action="store_true",
+                          help="Also show the lost message on the Windows lock screen while Lost Mode is on.")
+    lm_sub.add_parser("disallow", help="Refuse Lost Mode from the Fleet Console (the default).")
+    lm_sub.add_parser("restore-lock-screen", help="Remove a red Lost Mode picture left on the Windows lock screen.")
 
     test_event = subparsers.add_parser("test-event", help="Create a synthetic event (dry-run unless explicitly requested).")
     _add_config_argument(test_event)
@@ -320,7 +325,8 @@ def _run_agent(args: argparse.Namespace, config: AppConfig) -> int:
             notifier = DesktopNotifier()
         sync_client = None
         if config.server.enabled and not args.dry_run:
-            sync_client = FleetSyncClient(config.server, state_dir=state_dir, logger=logger)
+            sync_client = FleetSyncClient(config.server, state_dir=state_dir, logger=logger,
+                                          change_lock_screen=config.lost_mode.change_lock_screen)
         phone_alerts = None
         if config.phone_alerts.enabled and not args.dry_run:
             from .core.phone_alerts import PhoneAlertSender, describe_problem
@@ -332,6 +338,7 @@ def _run_agent(args: argparse.Namespace, config: AppConfig) -> int:
         engine = TripWireEngine(
             config, monitors, storage, dry_run=args.dry_run, logger=logger, notifier=notifier,
             sync_client=sync_client, phone_alerts=phone_alerts,
+            manage_lock_screen=not args.dry_run and state_dir == default_state_dir(),
         )
         if args.once:
             try:
@@ -892,7 +899,23 @@ def main(argv: list[str] | None = None) -> int:
                 else:
                     print("Persistent Lost Mode: OFF")
                 return 0
+            if args.lost_mode_command == "restore-lock-screen":
+                from .core.lockscreen import restore_lockscreen
+
+                if load_lost_mode(state_dir):
+                    print("Lost Mode is on. Clear it first, in the Fleet Console or with 'tripwire lost-mode clear --pin ...'.", file=sys.stderr)
+                    return 2
+                ok, message = restore_lockscreen(state_dir, force=True)
+                print(message, file=sys.stdout if ok else sys.stderr)
+                return 0 if ok else 2
             cfg = load_config(config_path)
+            if args.lost_mode_command in {"allow", "disallow"}:
+                cfg.server.allow_lost_mode = args.lost_mode_command == "allow"
+                cfg.lost_mode.change_lock_screen = bool(getattr(args, "lock_screen", False))
+                save_config(cfg, config_path)
+                print(f"Lost Mode from the Fleet Console: {'allowed' if cfg.server.allow_lost_mode else 'refused'}. "
+                      "Restart the TripWire agent to use the new setting.")
+                return 0
             if args.lost_mode_command == "set-pin":
                 cfg.lost_mode.owner_unlock_pin_hash = hash_unlock_pin(args.pin)
                 saved = save_config(cfg, config_path)

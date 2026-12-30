@@ -21,6 +21,8 @@ def create_server_backup(
     upload_token: str | None = None,
 ) -> dict[str, Any]:
     """Create a consistent tar.gz snapshot of fleet.db and uploads/, then prune old backups."""
+    if upload_url and not upload_url.lower().startswith("https://"):
+        raise ValueError("The upload address must start with https://.")
     src_dir = Path(data_dir).expanduser().resolve()
     db_file = src_dir / "fleet.db"
     if not db_file.is_file():
@@ -50,14 +52,18 @@ def create_server_backup(
             dst_conn.close()
             src_conn.close()
 
-        with tarfile.open(temp_archive, "w:gz") as tar:
-            tar.add(db_copy, arcname="fleet.db")
-            uploads = src_dir / "uploads"
-            if uploads.is_dir():
-                tar.add(uploads, arcname="uploads")
-            vapid = src_dir / "push-signing-key.pem"
-            if vapid.is_file():
-                tar.add(vapid, arcname="push-signing-key.pem")
+        try:
+            with tarfile.open(temp_archive, "w:gz") as tar:
+                tar.add(db_copy, arcname="fleet.db")
+                uploads = src_dir / "uploads"
+                if uploads.is_dir():
+                    tar.add(uploads, arcname="uploads")
+                vapid = src_dir / "push-signing-key.pem"
+                if vapid.is_file():
+                    tar.add(vapid, arcname="push-signing-key.pem")
+        except BaseException:
+            temp_archive.unlink(missing_ok=True)
+            raise
 
     os.replace(temp_archive, archive_path)
     if os.name != "nt":
