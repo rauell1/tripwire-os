@@ -59,6 +59,7 @@ Add `--no-photo` to any setup command to send text only.
 ## Good to know
 
 - **No internet?** Alerts wait on the laptop and go out when the connection is back. An alert that arrives late says so.
+- **Only real sign-in attempts:** some programs, such as Chrome, check the Windows password by themselves. TripWire keeps these in Evidence as **Password Check by an App** (one per program and hour) and sends no alert and takes no photo.
 - **Not too many:** at most 20 alerts an hour (`phone_alerts.max_per_hour`). A burst of wrong passwords is sent as one summary. Everything is still kept in the vault.
 - **Where settings are kept:** in your TripWire `config.json`, which only your user account can read.
 - **Photos leave the laptop:** with **Attach the camera photo** on, the photo is sent to the service you chose. Untick it to send text only.

@@ -32,7 +32,14 @@ def self_command(*args: str) -> list[str]:
     return [str(python_exe), "-m", "tripwire", *args]
 
 
-def launch_remote_alert(message: str, *, sound: bool, seconds: int) -> tuple[bool, str]:
+def launch_remote_alert(
+    message: str,
+    *,
+    sound: bool,
+    seconds: int,
+    persistent: bool = False,
+    state_dir: str | Path | None = None,
+) -> tuple[bool, str]:
     """Start the alarm window in its own process."""
     seconds = max(5, min(int(seconds), MAX_SECONDS))
     args = ["remote-alert", "--seconds", str(seconds)]
@@ -40,6 +47,10 @@ def launch_remote_alert(message: str, *, sound: bool, seconds: int) -> tuple[boo
         args += ["--message", message]
     if sound:
         args.append("--sound")
+    if persistent:
+        args.append("--persistent")
+    if state_dir:
+        args += ["--state-dir", str(state_dir)]
     try:
         # No console window, but the alarm window itself must show: the
         # hidden-window start-up flags are left out on purpose.
@@ -52,6 +63,8 @@ def launch_remote_alert(message: str, *, sound: bool, seconds: int) -> tuple[boo
                          stderr=subprocess.DEVNULL, close_fds=True, **kwargs)
     except OSError as exc:
         return False, f"Could not start the alarm window: {exc}"
+    if persistent:
+        return True, "Persistent Lost Mode alarm launched."
     what = "Alarm sounding" if sound else "Message shown"
     return True, f"{what} for {seconds} seconds."
 
@@ -63,8 +76,8 @@ class _Sound:
         self._stop = threading.Event()
         self._process: subprocess.Popen | None = None
 
-    def start(self, seconds: int) -> None:
-        threading.Thread(target=self._run, args=(seconds,), name="tripwire-alarm", daemon=True).start()
+    def start(self, seconds: int, *, loop_forever: bool = False) -> None:
+        threading.Thread(target=self._run, args=(seconds, loop_forever), name="tripwire-alarm", daemon=True).start()
 
     def stop(self) -> None:
         self._stop.set()
@@ -74,8 +87,8 @@ class _Sound:
             except OSError:
                 pass
 
-    def _run(self, seconds: int) -> None:
-        deadline = time.monotonic() + seconds
+    def _run(self, seconds: int, loop_forever: bool = False) -> None:
+        deadline = float("inf") if loop_forever else (time.monotonic() + seconds)
         if sys.platform == "win32":
             self._raise_windows_volume()
             import winsound
@@ -129,28 +142,46 @@ class _Sound:
             pass
 
 
-def run_remote_alert(message: str, *, sound: bool, seconds: int) -> int:
-    """Show the full-screen note (and sound) until the time is up or Stop is pressed."""
+def run_remote_alert(
+    message: str,
+    *,
+    sound: bool,
+    seconds: int,
+    persistent: bool = False,
+    state_dir: str | Path | None = None,
+) -> int:
+    """Show the full-screen note (and sound). In persistent Lost Mode it cannot be closed without phone clearance or Owner PIN."""
     import tkinter as tk
+    from ..config import default_state_dir
+    from .lost_mode import clear_ui_pid, is_lost_mode_ui_running, load_lost_mode, verify_and_clear_lost_mode, write_ui_pid
+
+    resolved_state = Path(state_dir).expanduser() if state_dir else default_state_dir()
+    lost_state = load_lost_mode(resolved_state) if persistent else None
+    if persistent and (lost_state is None or is_lost_mode_ui_running(resolved_state)):
+        return 0
+    if persistent:
+        write_ui_pid(resolved_state)
 
     seconds = max(5, min(int(seconds), MAX_SECONDS))
     root = tk.Tk()
-    root.title("TripWire OS")
+    root.title("TripWire OS - Lost Mode" if persistent else "TripWire OS")
     root.configure(bg="#b91c1c")
     root.attributes("-topmost", True)
     try:
         root.attributes("-fullscreen", True)
     except tk.TclError:
         root.geometry(f"{root.winfo_screenwidth()}x{root.winfo_screenheight()}+0+0")
+
     player = _Sound()
     if sound:
-        player.start(seconds)
+        player.start(seconds, loop_forever=persistent)
 
     frame = tk.Frame(root, bg="#b91c1c")
     frame.place(relx=0.5, rely=0.5, anchor="center")
-    tk.Label(frame, text="This laptop is protected by TripWire OS", bg="#b91c1c", fg="#ffffff",
-             font=("Segoe UI", 28, "bold")).pack(pady=(0, 24))
-    note = message or "This laptop has been reported lost. Please return it to its owner."
+    heading = "LOST MODE ACTIVE - LOCKED BY TRIPWIRE OS" if persistent else "This laptop is protected by TripWire OS"
+    tk.Label(frame, text=heading, bg="#b91c1c", fg="#ffffff",
+             font=("Segoe UI", 26, "bold")).pack(pady=(0, 24))
+    note = (lost_state.message if lost_state else message) or "This laptop has been reported lost. Please return it to its owner."
     tk.Label(frame, text=note, bg="#b91c1c", fg="#ffffff", font=("Segoe UI", 22), wraplength=int(root.winfo_screenwidth() * 0.7),
              justify="center").pack(pady=(0, 24))
     countdown = tk.StringVar()
@@ -158,21 +189,91 @@ def run_remote_alert(message: str, *, sound: bool, seconds: int) -> int:
 
     def close() -> None:
         player.stop()
+        if persistent:
+            clear_ui_pid(resolved_state)
         root.destroy()
 
-    tk.Button(frame, text="Close", command=close, font=("Segoe UI", 14, "bold"), padx=24, pady=8).pack()
-    end = time.monotonic() + seconds
+    if persistent:
+        countdown.set("This device is locked until cleared from the owner's Fleet Console.")
+        fallback_pin_hash = None
+        try:
+            from ..config import load_config
+            fallback_pin_hash = load_config().lost_mode.owner_unlock_pin_hash
+        except Exception:
+            fallback_pin_hash = None
+        effective_pin_hash = (lost_state.unlock_pin_hash if lost_state else None) or fallback_pin_hash
+        pin_entry = None
+        if effective_pin_hash:
+            pin_frame = tk.Frame(frame, bg="#991b1b", padx=16, pady=12)
+            pin_frame.pack(pady=(12, 0))
+            tk.Label(pin_frame, text="Owner Offline Unlock PIN:", bg="#991b1b", fg="#fee2e2",
+                     font=("Segoe UI", 12, "bold")).pack(side="left", padx=(0, 8))
+            pin_var = tk.StringVar()
+            pin_entry = tk.Entry(
+                pin_frame, textvariable=pin_var, show="*", width=18,
+                font=("Segoe UI", 14), bg="#ffffff", fg="#111827", insertbackground="#111827",
+                relief="solid", bd=1,
+            )
+            pin_entry.pack(side="left", padx=(0, 8))
+            status_var = tk.StringVar()
+            tk.Label(frame, textvariable=status_var, bg="#b91c1c", fg="#fde047", font=("Segoe UI", 12, "bold")).pack(pady=(8, 0))
 
-    def tick() -> None:
-        left = int(end - time.monotonic())
-        if left <= 0:
-            close()
-            return
-        countdown.set(f"This closes by itself in {left} seconds.")
-        root.lift()
-        root.after(1000, tick)
+            def try_unlock(_event=None) -> None:
+                entered = pin_entry.get()
+                if verify_and_clear_lost_mode(
+                    resolved_state,
+                    entered,
+                    fallback_pin_hash=fallback_pin_hash,
+                    update_lockscreen=True,
+                ):
+                    close()
+                else:
+                    pin_var.set("")
+                    status_var.set("Incorrect Owner Unlock PIN.")
+                    pin_entry.focus_set()
 
-    tick()
-    root.protocol("WM_DELETE_WINDOW", close)
+            tk.Button(pin_frame, text="Unlock", command=try_unlock, font=("Segoe UI", 12, "bold"), padx=14, pady=4).pack(side="left")
+            pin_entry.bind("<Return>", try_unlock)
+            pin_frame.bind("<Button-1>", lambda _e: pin_entry.focus_set())
+            root.after(150, lambda: (root.focus_force(), pin_entry.focus_set()))
+
+        def poll_lost_mode() -> None:
+            if load_lost_mode(resolved_state) is None:
+                close()
+                return
+            try:
+                write_ui_pid(resolved_state)
+            except OSError:
+                pass
+            root.attributes("-topmost", True)
+            root.lift()
+            if root.focus_get() is None:
+                root.focus_force()
+                if pin_entry is not None:
+                    pin_entry.focus_set()
+            elif pin_entry is not None and root.focus_get() is root:
+                pin_entry.focus_set()
+            root.after(1000, poll_lost_mode)
+
+        root.protocol("WM_DELETE_WINDOW", lambda: None)
+        root.bind("<Alt-F4>", lambda _e: "break")
+        root.bind("<Escape>", lambda _e: "break")
+        poll_lost_mode()
+    else:
+        tk.Button(frame, text="Close", command=close, font=("Segoe UI", 14, "bold"), padx=24, pady=8).pack()
+        end = time.monotonic() + seconds
+
+        def tick() -> None:
+            left = int(end - time.monotonic())
+            if left <= 0:
+                close()
+                return
+            countdown.set(f"This closes by itself in {left} seconds.")
+            root.lift()
+            root.after(1000, tick)
+
+        tick()
+        root.protocol("WM_DELETE_WINDOW", close)
+
     root.mainloop()
     return 0

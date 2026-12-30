@@ -4,11 +4,13 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import xml.etree.ElementTree as ET
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any
 
+from ..logon import APP_PASSWORD_CHECK, is_app_password_check
 from ..models import TripWireEvent
 from .base import BaseMonitor, utc_now
 from .powershell import PowerShellSession, shared_session
@@ -53,6 +55,10 @@ ConvertTo-Json -InputObject @($rows) -Depth 4 -Compress
 MAX_CATCH_UP = timedelta(days=7)
 # 4624 (logon type 7) and 4801 both describe one unlock; keep the first.
 UNLOCK_DEDUPE_WINDOW = timedelta(seconds=15)
+# A browser can check a password many times an hour; one record per program is enough.
+APP_CHECK_WINDOW = timedelta(hours=1)
+# Accounts Windows makes for its own desktop and font processes, not people.
+_INTERNAL_ACCOUNT = re.compile(r"(DWM|UMFD)-\d+", re.IGNORECASE)
 
 
 class WindowsSecurityMonitor(BaseMonitor):
@@ -70,6 +76,7 @@ class WindowsSecurityMonitor(BaseMonitor):
         self._cursor_time: datetime | None = None
         self._cursor_record_id = -1
         self._recent_unlocks: dict[str, datetime] = {}
+        self._app_checks: dict[str, tuple[datetime, int]] = {}  # program: (last logged, repeats since)
         self._session = session or shared_session()
         self._session.register("security", SECURITY_QUERY)
         self._load_cursor()
@@ -111,6 +118,8 @@ class WindowsSecurityMonitor(BaseMonitor):
         try:
             output = self._session.query("security", start.isoformat())
         except RuntimeError as exc:
+            if "timed out" in str(exc):  # a busy computer, not a missing permission
+                raise RuntimeError(f"Windows was too busy to read the Security log; trying again. {exc}") from exc
             raise RuntimeError(
                 "Cannot read Windows Security events. Add this account to the 'Event Log Readers' group "
                 f"(the 'Auto-start at sign-in' setup offers this) or run elevated: {exc}"
@@ -143,7 +152,7 @@ class WindowsSecurityMonitor(BaseMonitor):
         events: list[TripWireEvent] = []
         for timestamp, record_id, event_id, data in parsed:
             event = self._normalize(timestamp, record_id, event_id, data)
-            if event and not self._is_duplicate_unlock(event):
+            if event and not self._is_duplicate_unlock(event) and not self._is_repeated_app_check(event):
                 events.append(event)
             self._cursor_time = timestamp
             self._cursor_record_id = record_id
@@ -161,6 +170,20 @@ class WindowsSecurityMonitor(BaseMonitor):
         previous = self._recent_unlocks.get(key)
         self._recent_unlocks[key] = event.timestamp
         return previous is not None and abs(event.timestamp - previous) <= UNLOCK_DEDUPE_WINDOW
+
+    def _is_repeated_app_check(self, event: TripWireEvent) -> bool:
+        """Keep one record per program and hour, with a count of the ones left out."""
+        if event.event_type != APP_PASSWORD_CHECK:
+            return False
+        key = str(event.details.get("processName") or "").casefold()
+        logged, repeats = self._app_checks.get(key, (None, 0))
+        if logged is not None and event.timestamp - logged < APP_CHECK_WINDOW:
+            self._app_checks[key] = (logged, repeats + 1)
+            return True
+        if repeats:
+            event.details["repeats_not_logged"] = repeats
+        self._app_checks[key] = (event.timestamp, 0)
+        return False
 
     def close(self) -> None:
         self._session.close()
@@ -181,6 +204,8 @@ class WindowsSecurityMonitor(BaseMonitor):
     @staticmethod
     def _normalize(timestamp: datetime, record_id: int, event_id: int, data: dict[str, str]) -> TripWireEvent | None:
         username = (data.get("TargetUserName") or data.get("SubjectUserName") or "").strip()
+        if username == "-":  # how Windows writes "unknown"
+            username = ""
         domain = (data.get("TargetDomainName") or "").strip()
         logon_type = (data.get("LogonType") or "").strip()
         source_ip = (data.get("IpAddress") or "").strip()
@@ -198,11 +223,14 @@ class WindowsSecurityMonitor(BaseMonitor):
                 details[key[0].lower() + key[1:]] = data[key]
 
         if event_id == 4625:
+            if is_app_password_check(details):
+                return TripWireEvent(APP_PASSWORD_CHECK, timestamp=timestamp, username=username or None,
+                                     source="Windows Security 4625", details=details)
             return TripWireEvent("LOGIN_FAILED", timestamp=timestamp, username=username or None, source="Windows Security 4625", details=details)
         if event_id == 4624:
             if logon_type and logon_type not in {"2", "7", "10", "11", "12"}:
                 return None  # Avoid service, batch, and network logons as user-presence signals.
-            if not username or username.casefold() in {"system", "local service", "network service", "anonymous logon"} or username.endswith("$"):
+            if not username or username.casefold() in {"system", "local service", "network service", "anonymous logon"} or username.endswith("$") or _INTERNAL_ACCOUNT.fullmatch(username):
                 return None
             kind = "SESSION_UNLOCKED" if logon_type == "7" else "LOGIN_SUCCEEDED"
             return TripWireEvent(kind, timestamp=timestamp, username=username, source="Windows Security 4624", details=details)

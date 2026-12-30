@@ -28,6 +28,8 @@ import urllib.request
 from pathlib import Path
 from typing import Any, Callable
 
+from ..logon import is_app_password_check
+
 try:  # optional dependency
     from cryptography.hazmat.primitives import hashes, serialization
     from cryptography.hazmat.primitives.asymmetric import ec
@@ -48,6 +50,8 @@ NOTIFICATION_TYPES = {
     "wrong_password": "A wrong password was typed",
     "risky_sign_in": "Someone signed in right after a wrong password",
     "usb_while_locked": "A USB drive was plugged in while the screen was locked",
+    "untrusted_usb": "An untrusted USB drive or suspicious USB script was detected",
+    "geofence_alert": "A laptop connected to an untrusted Wi-Fi or left its safe zone",
     "laptop_offline": "A laptop stopped reporting, or TripWire was stopped on it",
 }
 DEFAULT_PREFS = {key: True for key in NOTIFICATION_TYPES}
@@ -147,23 +151,53 @@ def notification_for_event(device_name: str, record: dict[str, Any], image_url: 
     details = record.get("details") if isinstance(record.get("details"), dict) else {}
     user = record.get("username")
     who = f" as {user}" if user else ""
+    quick_actions = [
+        {"action": "lock", "title": "Lock Laptop"},
+        {"action": "alarm", "title": "Sound Alarm"},
+    ]
     if kind == "LOGIN_FAILED":
-        if details.get("event_log_coalesced"):
+        # The second check covers laptops whose agent is older than this server.
+        if details.get("event_log_coalesced") or is_app_password_check(details):
             return None
         return "wrong_password", {"title": f"Wrong password on {device_name}",
-                                  "body": f"Someone typed a wrong password{who}.", "image": image_url}
+                                  "body": f"Someone typed a wrong password{who}.", "image": image_url,
+                                  "actions": quick_actions}
     if kind == "EVENT_BURST_SUMMARY":
         total = details.get("total_in_window_including_first_record")
         count = f"{total} wrong passwords" if isinstance(total, int) and total > 1 else "Several wrong passwords"
         return "wrong_password", {"title": f"Repeated wrong passwords on {device_name}",
-                                  "body": f"{count} were typed in quick succession."}
+                                  "body": f"{count} were typed in quick succession.",
+                                  "actions": quick_actions}
     if kind in {"LOGIN_SUCCEEDED", "SESSION_UNLOCKED"} and "success_after_recent_failure" in flags:
         return "risky_sign_in", {"title": f"Sign-in on {device_name} after a wrong password",
                                  "body": f"The laptop was unlocked{who} shortly after a wrong password.",
-                                 "image": image_url}
+                                 "image": image_url, "actions": quick_actions}
+    if kind in {"USB_STORAGE_CONNECTED", "EXTERNAL_MOUNT_ADDED"} and "suspicious_usb_files" in flags:
+        files = details.get("suspicious_files") or []
+        sample = ", ".join(str(f) for f in files[:3])
+        return "untrusted_usb", {"title": f"Suspicious USB script on {device_name}",
+                                 "body": f"Found suspicious files on USB: {sample or 'script/executable'}.",
+                                 "image": image_url, "actions": quick_actions}
+    if kind in {"USB_STORAGE_CONNECTED", "EXTERNAL_MOUNT_ADDED"} and "untrusted_usb" in flags:
+        locked_note = " Laptop was auto-locked." if "auto_locked" in flags else ""
+        return "untrusted_usb", {"title": f"Untrusted USB drive on {device_name}",
+                                 "body": f"An untrusted USB drive was plugged in.{locked_note}",
+                                 "image": image_url, "actions": quick_actions}
     if kind == "USB_STORAGE_CONNECTED" and "while_locked" in flags:
         return "usb_while_locked", {"title": f"USB drive plugged into {device_name}",
-                                    "body": "A USB drive was connected while the screen was locked."}
+                                    "body": "A USB drive was connected while the screen was locked.",
+                                    "image": image_url, "actions": quick_actions}
+    if kind == "GEOFENCE_ALERT" or "outside_geofence" in flags or "untrusted_wifi" in flags:
+        reasons = []
+        if "untrusted_wifi" in flags:
+            wifi = details.get("wifi")
+            reasons.append(f"untrusted Wi-Fi ({wifi})" if wifi else "untrusted Wi-Fi")
+        if "outside_geofence" in flags:
+            dist = details.get("distance_km")
+            reasons.append(f"{dist} km from safe zone" if dist is not None else "outside safe zone")
+        return "geofence_alert", {"title": f"Location/Wi-Fi alert on {device_name}",
+                                  "body": "Detected: " + " and ".join(reasons) + ".",
+                                  "actions": quick_actions}
     return None
 
 

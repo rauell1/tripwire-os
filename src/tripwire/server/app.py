@@ -31,6 +31,8 @@ REMOTE_COMMANDS = {
     "LOCK_WORKSTATION": True,
     "SOUND_ALARM": True,
     "SHOW_MESSAGE": True,
+    "LOST_MODE_ON": True,
+    "LOST_MODE_OFF": True,
     "LOCATE": False,
 }
 MAX_MESSAGE_CHARS = 300
@@ -240,6 +242,15 @@ class _FleetRequestHandler(BaseHTTPRequestHandler):
         user = self.server.db.get_session_user(self._cookie_token())
         if not user:
             self._send_json(HTTPStatus.UNAUTHORIZED, {"error": "Authentication required."})
+            return None
+        return user
+
+    def _require_admin_role(self) -> dict[str, Any] | None:
+        user = self._require_admin()
+        if not user:
+            return None
+        if str(user.get("role") or "").lower() != "admin":
+            self._send_json(HTTPStatus.FORBIDDEN, {"error": "Administrator role required for this action."})
             return None
         return user
 
@@ -454,6 +465,18 @@ class _FleetRequestHandler(BaseHTTPRequestHandler):
             self.wfile.write(data)
             return
 
+        if path == "/api/users":
+            if not self._require_admin_role():
+                return
+            self._send_json(HTTPStatus.OK, {"users": self.server.db.list_users()})
+            return
+
+        if path == "/api/policies":
+            if not self._require_admin():
+                return
+            self._send_json(HTTPStatus.OK, {"policies": self.server.db.list_policies()})
+            return
+
         self._send_json(HTTPStatus.NOT_FOUND, {"error": "Not found."})
 
     def do_POST(self) -> None:  # noqa: N802
@@ -575,7 +598,7 @@ class _FleetRequestHandler(BaseHTTPRequestHandler):
 
         # ---- Admin Device Management & Remote Commands ----
         if path == "/api/devices/enroll":
-            if not self._require_admin():
+            if not self._require_admin_role():
                 return
             try:
                 enrolled = self.server.db.enroll_device(str(body.get("name", "")))
@@ -587,7 +610,7 @@ class _FleetRequestHandler(BaseHTTPRequestHandler):
             return
 
         if path.startswith("/api/devices/") and path.endswith("/pair"):
-            if not self._require_admin():
+            if not self._require_admin_role():
                 return
             device_id = urllib.parse.unquote(path[len("/api/devices/"):-len("/pair")])
             if not self.server.db.get_device(device_id):
@@ -597,7 +620,7 @@ class _FleetRequestHandler(BaseHTTPRequestHandler):
             return
 
         if path.startswith("/api/devices/") and path.endswith("/command"):
-            user = self._require_admin()
+            user = self._require_admin_role()
             if not user:
                 return
             device_id = urllib.parse.unquote(path[len("/api/devices/"):-len("/command")])
@@ -617,6 +640,19 @@ class _FleetRequestHandler(BaseHTTPRequestHandler):
                     self._send_json(HTTPStatus.FORBIDDEN, {"error": "Incorrect password. Nothing was sent."})
                     return
             payload: dict[str, Any] = {}
+            if command_type == "LOST_MODE_ON":
+                message = " ".join(str(body.get("message", "")).split())[:MAX_MESSAGE_CHARS]
+                payload["message"] = message or "This laptop has been reported lost or stolen. Please return it to its owner."
+                payload["sound"] = bool(body.get("sound", True))
+                payload["lock_workstation"] = bool(body.get("lock_workstation", True))
+                raw_pin = str(body.get("unlock_pin") or "").strip()
+                if raw_pin:
+                    from ..core.lost_mode import hash_unlock_pin
+                    try:
+                        payload["unlock_pin_hash"] = hash_unlock_pin(raw_pin)
+                    except ValueError as exc:
+                        self._send_json(HTTPStatus.BAD_REQUEST, {"error": str(exc)})
+                        return
             if command_type == "SHOW_MESSAGE":
                 message = " ".join(str(body.get("message", "")).split())[:MAX_MESSAGE_CHARS]
                 if not message:
@@ -636,7 +672,7 @@ class _FleetRequestHandler(BaseHTTPRequestHandler):
             return
 
         if path.startswith("/api/devices/") and path.endswith("/lock"):
-            user = self._require_admin()
+            user = self._require_admin_role()
             if not user:
                 return
             device_id = urllib.parse.unquote(path[len("/api/devices/"):-len("/lock")])
@@ -739,6 +775,16 @@ class _FleetRequestHandler(BaseHTTPRequestHandler):
                 last_ip=self.client_address[0] if self.client_address else None,
                 status=body.get("status") if isinstance(body.get("status"), dict) else {},
             )
+            if body.get("policy_version") is not None:
+                try:
+                    self.server.db.update_device_policy_version(device["device_id"], int(body["policy_version"]))
+                except (TypeError, ValueError):
+                    pass
+            self.server.db.update_device_lost_mode(
+                device["device_id"],
+                active=bool(body.get("lost_mode_active", False)),
+                allow_lost_mode=bool(body.get("allow_lost_mode", False)),
+            )
             if isinstance(body.get("location"), dict):
                 self.server.db.record_location(device["device_id"], body["location"], seen_from_ip=self._client())
             if isinstance(body.get("status"), dict) and body["status"].get("agent_stopping"):
@@ -749,7 +795,15 @@ class _FleetRequestHandler(BaseHTTPRequestHandler):
                     "body": "The agent was stopped, so this laptop is not watched until it starts again.",
                     "device_id": device["device_id"]})
             pending = self.server.db.pending_commands(device["device_id"])
-            self._send_json(HTTPStatus.OK, {"ok": True, "commands": pending})
+            resp: dict[str, Any] = {"ok": True, "commands": pending}
+            try:
+                cur_pv = int(body.get("policy_version") or 0)
+            except (TypeError, ValueError):
+                cur_pv = 0
+            pending_policy = self.server.db.pending_policy_for_device(device["device_id"], cur_pv)
+            if pending_policy is not None:
+                resp["policy"] = pending_policy
+            self._send_json(HTTPStatus.OK, resp)
             return
 
         if path == "/api/agent/events":
@@ -798,16 +852,113 @@ class _FleetRequestHandler(BaseHTTPRequestHandler):
             self._send_json(HTTPStatus.OK, {"ok": True})
             return
 
+        if path == "/api/users":
+            if not self._require_admin_role():
+                return
+            role = str(body.get("role") or "viewer").strip().lower()
+            if role not in {"admin", "viewer"}:
+                self._send_json(HTTPStatus.BAD_REQUEST, {"error": "Role must be 'admin' or 'viewer'."})
+                return
+            try:
+                created = self.server.db.create_user(str(body.get("username", "")), str(body.get("password", "")), role=role)
+            except ValueError as exc:
+                self._send_json(HTTPStatus.BAD_REQUEST, {"error": str(exc)})
+                return
+            self._send_json(HTTPStatus.CREATED, {"user": created})
+            return
+
+        if path == "/api/backup":
+            if not self._require_admin_role():
+                return
+            from .backup import create_server_backup
+            try:
+                info = create_server_backup(self.server.db.data_dir)
+            except OSError as exc:
+                self._send_json(HTTPStatus.INTERNAL_SERVER_ERROR, {"error": f"Backup failed: {exc}"})
+                return
+            self._send_json(HTTPStatus.CREATED, {"backup": info})
+            return
+
+        self._send_json(HTTPStatus.NOT_FOUND, {"error": "Not found."})
+
+    def do_PUT(self) -> None:  # noqa: N802
+        parsed = urllib.parse.urlparse(self.path)
+        path = parsed.path
+        if not self._same_origin():
+            self._send_json(HTTPStatus.FORBIDDEN, {"error": "Request refused: it did not come from this dashboard."})
+            return
+        try:
+            body = self._read_json()
+        except ValueError as exc:
+            self._send_json(HTTPStatus.BAD_REQUEST, {"error": str(exc)})
+            return
+        user = self._require_admin_role()
+        if not user:
+            return
+        if path.startswith("/api/users/") and path.endswith("/role"):
+            user_id = urllib.parse.unquote(path[len("/api/users/"):-len("/role")])
+            try:
+                updated = self.server.db.update_user_role(user_id, str(body.get("role", "")))
+            except ValueError as exc:
+                self._send_json(HTTPStatus.BAD_REQUEST, {"error": str(exc)})
+                return
+            if not updated:
+                self._send_json(HTTPStatus.NOT_FOUND, {"error": "User not found."})
+                return
+            self._send_json(HTTPStatus.OK, {"ok": True})
+            return
+        if path.startswith("/api/devices/") and path.endswith("/group"):
+            device_id = urllib.parse.unquote(path[len("/api/devices/"):-len("/group")])
+            try:
+                updated = self.server.db.set_device_group(device_id, str(body.get("group_name", "Default")))
+            except ValueError as exc:
+                self._send_json(HTTPStatus.BAD_REQUEST, {"error": str(exc)})
+                return
+            if not updated:
+                self._send_json(HTTPStatus.NOT_FOUND, {"error": "Device not found."})
+                return
+            self._send_json(HTTPStatus.OK, {"ok": True})
+            return
+        if path.startswith("/api/policies/"):
+            group_name = urllib.parse.unquote(path[len("/api/policies/"):])
+            settings = body.get("settings")
+            if not isinstance(settings, dict):
+                self._send_json(HTTPStatus.BAD_REQUEST, {"error": "'settings' must be a JSON object."})
+                return
+            try:
+                policy = self.server.db.upsert_policy(group_name, settings, updated_by=user["username"])
+            except ValueError as exc:
+                self._send_json(HTTPStatus.BAD_REQUEST, {"error": str(exc)})
+                return
+            self._send_json(HTTPStatus.OK, {"policy": policy})
+            return
         self._send_json(HTTPStatus.NOT_FOUND, {"error": "Not found."})
 
     def do_DELETE(self) -> None:  # noqa: N802
         parsed = urllib.parse.urlparse(self.path)
         path = parsed.path
+        if path.startswith("/api/users/"):
+            if not self._same_origin():
+                self._send_json(HTTPStatus.FORBIDDEN, {"error": "Request refused: it did not come from this dashboard."})
+                return
+            if not self._require_admin_role():
+                return
+            user_id = urllib.parse.unquote(path[len("/api/users/"):])
+            try:
+                deleted = self.server.db.delete_user(user_id)
+            except ValueError as exc:
+                self._send_json(HTTPStatus.BAD_REQUEST, {"error": str(exc)})
+                return
+            if not deleted:
+                self._send_json(HTTPStatus.NOT_FOUND, {"error": "User not found."})
+                return
+            self._send_json(HTTPStatus.OK, {"ok": True})
+            return
         if path.startswith("/api/devices/"):
             if not self._same_origin():
                 self._send_json(HTTPStatus.FORBIDDEN, {"error": "Request refused: it did not come from this dashboard."})
                 return
-            if not self._require_admin():
+            if not self._require_admin_role():
                 return
             device_id = urllib.parse.unquote(path[len("/api/devices/"):])
             deleted = self.server.db.delete_device(device_id)

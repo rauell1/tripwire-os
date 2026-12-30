@@ -130,6 +130,13 @@ def build_parser() -> argparse.ArgumentParser:
     srv_reset.add_argument("--username", required=True, help="The admin account name.")
     srv_reset.add_argument("--data-dir", default=None, help="The server's data directory, if not the default.")
 
+    srv_backup = server_sub.add_parser("backup", help="Create an atomic tar.gz backup of fleet.db and uploads/.")
+    srv_backup.add_argument("--data-dir", default=None, help="Directory where fleet.db lives.")
+    srv_backup.add_argument("--output-dir", default=None, help="Destination directory for backup archives.")
+    srv_backup.add_argument("--keep", type=int, default=7, help="Number of recent backups to keep (default: 7, 0 keeps all).")
+    srv_backup.add_argument("--upload-url", default=None, help="Optional HTTPS PUT URL to upload the backup archive.")
+    srv_backup.add_argument("--upload-token", default=None, help="Optional Bearer token for --upload-url.")
+
     server_sub.add_parser("disconnect", help="Disable Fleet Server sync and clear stored device token.")
 
     phone = subparsers.add_parser("phone-alerts", help="Send alerts from this laptop to your phone (ntfy, Telegram or email).")
@@ -160,6 +167,22 @@ def build_parser() -> argparse.ArgumentParser:
     remote_alert.add_argument("--message", default="")
     remote_alert.add_argument("--sound", action="store_true")
     remote_alert.add_argument("--seconds", type=int, default=60)
+    remote_alert.add_argument("--persistent", action="store_true")
+    remote_alert.add_argument("--state-dir", default=None)
+
+    lost_mode = subparsers.add_parser("lost-mode", help="Check status, set Owner Offline Unlock PIN, or clear Persistent Lost Mode.")
+    _add_config_argument(lost_mode)
+    lm_sub = lost_mode.add_subparsers(dest="lost_mode_command", required=True)
+    lm_sub.add_parser("status", help="Show whether Persistent Lost Mode is active.")
+    lm_pin = lm_sub.add_parser("set-pin", help="Set the owner offline unlock PIN (stored as a salted scrypt hash).")
+    lm_pin.add_argument("--pin", required=True, help="PIN or passphrase (4+ characters).")
+    lm_clear = lm_sub.add_parser("clear", help="Clear Persistent Lost Mode offline using the Owner Unlock PIN.")
+    lm_clear.add_argument("--pin", default="", help="Owner Unlock PIN (not needed when Lost Mode is already off).")
+    lm_allow = lm_sub.add_parser("allow", help="Let the Fleet Console switch Lost Mode on for this laptop.")
+    lm_allow.add_argument("--lock-screen", action="store_true",
+                          help="Also show the lost message on the Windows lock screen while Lost Mode is on.")
+    lm_sub.add_parser("disallow", help="Refuse Lost Mode from the Fleet Console (the default).")
+    lm_sub.add_parser("restore-lock-screen", help="Remove a red Lost Mode picture left on the Windows lock screen.")
 
     test_event = subparsers.add_parser("test-event", help="Create a synthetic event (dry-run unless explicitly requested).")
     _add_config_argument(test_event)
@@ -302,7 +325,8 @@ def _run_agent(args: argparse.Namespace, config: AppConfig) -> int:
             notifier = DesktopNotifier()
         sync_client = None
         if config.server.enabled and not args.dry_run:
-            sync_client = FleetSyncClient(config.server, state_dir=state_dir, logger=logger)
+            sync_client = FleetSyncClient(config.server, state_dir=state_dir, logger=logger,
+                                          change_lock_screen=config.lost_mode.change_lock_screen)
         phone_alerts = None
         if config.phone_alerts.enabled and not args.dry_run:
             from .core.phone_alerts import PhoneAlertSender, describe_problem
@@ -314,6 +338,7 @@ def _run_agent(args: argparse.Namespace, config: AppConfig) -> int:
         engine = TripWireEngine(
             config, monitors, storage, dry_run=args.dry_run, logger=logger, notifier=notifier,
             sync_client=sync_client, phone_alerts=phone_alerts,
+            manage_lock_screen=not args.dry_run and state_dir == default_state_dir(),
         )
         if args.once:
             try:
@@ -572,6 +597,25 @@ def _run_server(args: argparse.Namespace, config_path: Path) -> int:
             print(str(exc), file=sys.stderr)
             return 2
         return 0
+    if args.server_command == "backup":
+        from .server.backup import create_server_backup
+
+        data_dir = Path(args.data_dir).expanduser() if args.data_dir else (default_state_dir() / "fleet-server")
+        try:
+            info = create_server_backup(
+                data_dir,
+                output_dir=args.output_dir,
+                keep=args.keep,
+                upload_url=args.upload_url,
+                upload_token=args.upload_token,
+            )
+        except (OSError, ValueError) as exc:
+            print(f"Backup failed: {exc}", file=sys.stderr)
+            return 2
+        print(f"Backup saved: {info['archive_path']} ({info['size_bytes'] / 1024:.1f} KB, pruned {info['pruned']} old).")
+        if info["uploaded"]:
+            print("Backup uploaded to remote URL.")
+        return 0
     if args.server_command == "reset-2fa":
         from .server import FleetDatabase
 
@@ -781,7 +825,7 @@ def _run_phone_alerts(args: argparse.Namespace, config: AppConfig, config_path: 
 
 
 _KNOWN_COMMANDS = {"init", "agent", "status", "protection-check", "vault", "autostart", "server", "test-event", "gui", "update",
-                   "changes", "restore", "uninstall", "remote-alert", "phone-alerts"}
+                   "changes", "restore", "uninstall", "remote-alert", "phone-alerts", "lost-mode"}
 
 
 def _normalize_frozen_argv(argv: list[str]) -> list[str]:
@@ -836,7 +880,57 @@ def main(argv: list[str] | None = None) -> int:
         if args.command == "remote-alert":
             from .core.remote_alert import run_remote_alert
 
-            return run_remote_alert(args.message, sound=args.sound, seconds=args.seconds)
+            return run_remote_alert(
+                args.message,
+                sound=args.sound,
+                seconds=args.seconds,
+                persistent=args.persistent,
+                state_dir=args.state_dir,
+            )
+        if args.command == "lost-mode":
+            from .core.lost_mode import hash_unlock_pin, load_lost_mode, verify_and_clear_lost_mode
+
+            config_path = Path(args.config).expanduser() if getattr(args, "config", None) else default_config_path()
+            state_dir = default_state_dir()
+            if args.lost_mode_command == "status":
+                state = load_lost_mode(state_dir)
+                if state:
+                    print(f"Persistent Lost Mode: ACTIVE (triggered by {state.triggered_by} at {state.triggered_at})")
+                else:
+                    print("Persistent Lost Mode: OFF")
+                return 0
+            if args.lost_mode_command == "restore-lock-screen":
+                from .core.lockscreen import restore_lockscreen
+
+                if load_lost_mode(state_dir):
+                    print("Lost Mode is on. Clear it first, in the Fleet Console or with 'tripwire lost-mode clear --pin ...'.", file=sys.stderr)
+                    return 2
+                ok, message = restore_lockscreen(state_dir, force=True)
+                print(message, file=sys.stdout if ok else sys.stderr)
+                return 0 if ok else 2
+            cfg = load_config(config_path)
+            if args.lost_mode_command in {"allow", "disallow"}:
+                cfg.server.allow_lost_mode = args.lost_mode_command == "allow"
+                cfg.lost_mode.change_lock_screen = bool(getattr(args, "lock_screen", False))
+                save_config(cfg, config_path)
+                print(f"Lost Mode from the Fleet Console: {'allowed' if cfg.server.allow_lost_mode else 'refused'}. "
+                      "Restart the TripWire agent to use the new setting.")
+                return 0
+            if args.lost_mode_command == "set-pin":
+                cfg.lost_mode.owner_unlock_pin_hash = hash_unlock_pin(args.pin)
+                saved = save_config(cfg, config_path)
+                print(f"Saved salted Owner Offline Unlock PIN hash to {saved}.")
+                return 0
+            if verify_and_clear_lost_mode(
+                state_dir,
+                args.pin,
+                fallback_pin_hash=cfg.lost_mode.owner_unlock_pin_hash,
+                update_lockscreen=True,
+            ):
+                print("Persistent Lost Mode cleared.")
+                return 0
+            print("Incorrect Owner Unlock PIN.", file=sys.stderr)
+            return 2
         if args.command == "server":
             config_path = Path(args.config).expanduser() if getattr(args, "config", None) else default_config_path()
             return _run_server(args, config_path)

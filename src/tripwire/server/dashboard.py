@@ -340,6 +340,10 @@ DASHBOARD_HTML = """<!DOCTYPE html>
         <label for="command-seconds">How long (seconds, up to 300)</label>
         <input id="command-seconds" type="number" min="5" max="300" value="60">
       </div>
+      <div id="command-pin-row" class="hidden">
+        <label for="command-unlock-pin">Optional Owner Offline Unlock PIN (4+ chars, in case laptop has no Wi-Fi)</label>
+        <input id="command-unlock-pin" type="password" autocomplete="off" placeholder="Optional offline unlock PIN">
+      </div>
       <label for="command-reason">Reason (kept in the audit log)</label>
       <input id="command-reason" placeholder="Laptop missing">
       <label for="command-password">Your admin password</label>
@@ -608,17 +612,19 @@ async function loadDevices() {
   tbody.innerHTML = devicesCache.map(d => `
     <tr data-device-row="${esc(d.device_id)}">
       <td><strong>${esc(d.name)}</strong><div class="muted">${esc(d.hostname || d.device_id)}</div></td>
-      <td><span class="badge ${d.online ? 'online' : 'offline'}">${d.online ? 'Online' : 'Offline'}</span></td>
+      <td><span class="badge ${d.online ? 'online' : 'offline'}">${d.online ? 'Online' : 'Offline'}</span>${d.lost_mode_active ? ' <span class="badge offline">LOST MODE</span>' : ''}</td>
       <td>${esc(d.os_info || '-')}<div class="muted">${esc(d.username || '')} ${d.last_ip ? '· ' + esc(d.last_ip) : ''}</div></td>
       <td>${esc(fmtTime(d.last_seen_at))}</td>
       <td>${describeLocation(d.location)}</td>
       <td><div class="allow-list">
         <span class="badge ${d.allow_remote_lock ? 'online' : ''}">Lock ${d.allow_remote_lock ? 'on' : 'off'}</span>
         <span class="badge ${d.allow_remote_alarm ? 'online' : ''}">Alarm ${d.allow_remote_alarm ? 'on' : 'off'}</span>
+        <span class="badge ${d.allow_lost_mode ? 'online' : ''}">Lost Mode ${d.allow_lost_mode ? 'on' : 'off'}</span>
         <span class="badge ${d.allow_location ? 'online' : ''}">Find ${d.allow_location ? 'on' : 'off'}</span>
       </div></td>
       <td class="row-actions">
         <button class="danger" data-action="command" data-type="LOCK_WORKSTATION" data-id="${esc(d.device_id)}" data-name="${esc(d.name)}">Lock</button>
+        <button class="danger" data-action="command" data-type="${d.lost_mode_active ? 'LOST_MODE_OFF' : 'LOST_MODE_ON'}" data-id="${esc(d.device_id)}" data-name="${esc(d.name)}">${d.lost_mode_active ? 'Clear Lost Mode' : 'Lost Mode'}</button>
         <button class="danger" data-action="command" data-type="SOUND_ALARM" data-id="${esc(d.device_id)}" data-name="${esc(d.name)}">Alarm</button>
         <button class="secondary" data-action="command" data-type="SHOW_MESSAGE" data-id="${esc(d.device_id)}" data-name="${esc(d.name)}">Message</button>
         <button class="secondary" data-action="locate" data-id="${esc(d.device_id)}" data-name="${esc(d.name)}">Locate</button>
@@ -753,6 +759,8 @@ const COMMAND_TEXT = {
   LOCK_WORKSTATION: ['Remote Lock', 'locks the screen of', 'Lock Laptop Now'],
   SOUND_ALARM: ['Sound Alarm', 'plays a loud alarm (turning the volume up) and shows a full-screen note on', 'Sound Alarm'],
   SHOW_MESSAGE: ['Show Message', 'shows your message full screen on', 'Show Message'],
+  LOST_MODE_ON: ['Enable Persistent Lost Mode', 'locks into full-screen alarm mode (surviving reboots until cleared from your phone) on', 'Engage Lost Mode'],
+  LOST_MODE_OFF: ['Turn Off Lost Mode', 'clears Persistent Lost Mode and stops the alarm on', 'Turn Off Lost Mode'],
 };
 
 function openCommandModal(type, deviceId, name) {
@@ -762,8 +770,13 @@ function openCommandModal(type, deviceId, name) {
   document.getElementById('command-submit').textContent = button;
   document.getElementById('command-device-id').value = deviceId;
   document.getElementById('command-type').value = type;
-  show('command-message-row', type === 'SHOW_MESSAGE');
-  show('command-seconds-row', type !== 'LOCK_WORKSTATION');
+  show('command-message-row', type === 'SHOW_MESSAGE' || type === 'LOST_MODE_ON');
+  show('command-seconds-row', type === 'SOUND_ALARM' || type === 'SHOW_MESSAGE');
+  show('command-pin-row', type === 'LOST_MODE_ON');
+  if (type === 'LOST_MODE_ON') {
+    document.getElementById('command-sound').checked = true;
+  }
+  document.getElementById('command-unlock-pin').value = '';
   document.getElementById('command-reason').value = '';
   document.getElementById('command-password').value = '';
   showError('command-error', null);
@@ -780,6 +793,7 @@ async function submitCommand(e) {
     message: document.getElementById('command-message').value.trim(),
     sound: document.getElementById('command-sound').checked,
     seconds: Number(document.getElementById('command-seconds').value) || 60,
+    unlock_pin: document.getElementById('command-unlock-pin').value.trim(),
   };
   try {
     await api(`/api/devices/${encodeURIComponent(deviceId)}/command`, { method: 'POST', body: JSON.stringify(body) });
@@ -980,8 +994,12 @@ async function savePrefs() {
 }
 
 let focusDevice = new URLSearchParams(location.search).get('device');
+let focusAction = new URLSearchParams(location.search).get('action');
 function openFromNotification(url) {
-  try { focusDevice = new URL(url, location.origin).searchParams.get('device'); } catch (e) { focusDevice = null; }
+  try {
+    const params = new URL(url, location.origin).searchParams;
+    focusDevice = params.get('device'); focusAction = params.get('action');
+  } catch (e) { focusDevice = null; focusAction = null; }
   refreshAll();
 }
 function applyFocus() {
@@ -994,7 +1012,11 @@ function applyFocus() {
     row.scrollIntoView({ behavior: 'smooth', block: 'center' });
     setTimeout(() => row.classList.remove('focus-row'), 4000);
   }
-  focusDevice = null;
+  // The Lock and Alarm buttons on a notification open the same form as here; it still asks for the password.
+  const type = { lock: 'LOCK_WORKSTATION', alarm: 'SOUND_ALARM' }[focusAction];
+  const device = devicesCache.find(d => d.device_id === focusDevice);
+  if (type && device) openCommandModal(type, device.device_id, device.name);
+  focusDevice = null; focusAction = null;
   if (location.search) history.replaceState(null, '', '/');
 }
 
@@ -1091,8 +1113,11 @@ self.addEventListener('push', (event) => {
       renotify: true,
       requireInteraction: data.kind !== 'test',
       timestamp: Date.now(),
-      data: { url },
+      data: { url, device_id: data.device_id || '' },
     };
+    if (Array.isArray(data.actions) && data.actions.length) {
+      options.actions = data.actions;
+    }
     if (data.image) {
       const image = await photoData(data.image);
       if (image) options.image = image;
@@ -1103,7 +1128,11 @@ self.addEventListener('push', (event) => {
 
 self.addEventListener('notificationclick', (event) => {
   event.notification.close();
-  const url = (event.notification.data && event.notification.data.url) || '/';
+  const meta = event.notification.data || {};
+  let url = meta.url || '/';
+  if (event.action && meta.device_id && (event.action === 'lock' || event.action === 'alarm')) {
+    url = '/?device=' + encodeURIComponent(meta.device_id) + '&action=' + encodeURIComponent(event.action);
+  }
   event.waitUntil((async () => {
     const windows = await self.clients.matchAll({ type: 'window', includeUncontrolled: true });
     for (const client of windows) {
