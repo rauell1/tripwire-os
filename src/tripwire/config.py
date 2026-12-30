@@ -85,8 +85,45 @@ class ServerSettings:
     ca_file: str | None = None
     # Let the Fleet Console sound an alarm or show a message on this laptop.
     allow_remote_alarm: bool = False
+    # Let the Fleet Console engage Persistent Lost Mode (survives reboots until cleared).
+    allow_lost_mode: bool = False
     # Send this laptop's position and Wi-Fi name to the Fleet Server (Find my laptop).
     share_location: bool = False
+    # Accept central policy updates pushed by Fleet Console admins for this device's group.
+    allow_policy_push: bool = False
+    # Last applied Fleet Console policy version number.
+    policy_version: int = 0
+
+
+@dataclass(slots=True)
+class UsbGuardSettings:
+    # Owner's trusted USB serials, device IDs, or volume labels (case-insensitive).
+    trusted_devices: list[str] = field(default_factory=list)
+    # Automatically lock the workstation when an untrusted USB storage device is inserted.
+    auto_lock_on_unknown_usb: bool = False
+    # Read-only scan of newly mounted removable drives for suspicious script/autorun files.
+    scan_suspicious_files: bool = True
+
+
+@dataclass(slots=True)
+class GeofenceSettings:
+    # Alert when the laptop connects to an untrusted Wi-Fi or moves outside a safe radius.
+    enabled: bool = False
+    trusted_wifi_ssids: list[str] = field(default_factory=list)
+    safe_latitude: float | None = None
+    safe_longitude: float | None = None
+    safe_radius_km: float = 5.0
+
+
+@dataclass(slots=True)
+class LostModeSettings:
+    # Offline intrusion triggers that engage Persistent Lost Mode even with no internet.
+    failed_login_threshold: int = 0
+    trigger_on_untrusted_usb: bool = False
+    offline_deadman_days: int = 0
+    # Salted scrypt hash of the owner's offline unlock PIN (never stored in plaintext).
+    owner_unlock_pin_hash: str | None = None
+    default_message: str = "This laptop has been reported lost or stolen. Please return it to its owner."
 
 
 @dataclass(slots=True)
@@ -139,13 +176,16 @@ class AppConfig:
     alerts: AlertSettings = field(default_factory=AlertSettings)
     server: ServerSettings = field(default_factory=ServerSettings)
     phone_alerts: PhoneAlertSettings = field(default_factory=PhoneAlertSettings)
+    usb_guard: UsbGuardSettings = field(default_factory=UsbGuardSettings)
+    geofence: GeofenceSettings = field(default_factory=GeofenceSettings)
+    lost_mode: LostModeSettings = field(default_factory=LostModeSettings)
 
     @classmethod
     def from_dict(cls, data: dict[str, Any]) -> "AppConfig":
         """Build a config while rejecting unknown top-level and nested keys."""
         if not isinstance(data, dict):
             raise ConfigError("Configuration root must be a JSON object.")
-        allowed = {"version", "agent", "camera", "storage", "monitors", "alerts", "server", "phone_alerts"}
+        allowed = {"version", "agent", "camera", "storage", "monitors", "alerts", "server", "phone_alerts", "usb_guard", "geofence", "lost_mode"}
         unknown = set(data) - allowed
         if unknown:
             raise ConfigError(f"Unknown configuration key(s): {', '.join(sorted(unknown))}")
@@ -183,6 +223,9 @@ class AppConfig:
                 alerts=section("alerts", AlertSettings, AlertSettings()),
                 server=section("server", ServerSettings, ServerSettings()),
                 phone_alerts=section("phone_alerts", PhoneAlertSettings, PhoneAlertSettings()),
+                usb_guard=section("usb_guard", UsbGuardSettings, UsbGuardSettings()),
+                geofence=section("geofence", GeofenceSettings, GeofenceSettings()),
+                lost_mode=section("lost_mode", LostModeSettings, LostModeSettings()),
             )
         except (TypeError, ValueError) as exc:
             if isinstance(exc, ConfigError):
@@ -204,7 +247,10 @@ class AppConfig:
                             ("storage.minimum_free_mb", self.storage.minimum_free_mb),
                             ("storage.retention_days", self.storage.retention_days),
                             ("storage.max_captures_mb", self.storage.max_captures_mb),
-                            ("server.sync_interval_seconds", self.server.sync_interval_seconds)):
+                            ("server.sync_interval_seconds", self.server.sync_interval_seconds),
+                            ("server.policy_version", self.server.policy_version),
+                            ("lost_mode.failed_login_threshold", self.lost_mode.failed_login_threshold),
+                            ("lost_mode.offline_deadman_days", self.lost_mode.offline_deadman_days)):
             if type(value) is not int:
                 raise ConfigError(f"{name} must be an integer.")
         if not 1 <= self.agent.poll_interval_seconds <= 3600:
@@ -258,7 +304,13 @@ class AppConfig:
                             ("server.verify_tls", self.server.verify_tls),
                             ("server.allow_insecure_http", self.server.allow_insecure_http),
                             ("server.allow_remote_alarm", self.server.allow_remote_alarm),
+                            ("server.allow_lost_mode", self.server.allow_lost_mode),
                             ("server.share_location", self.server.share_location),
+                            ("server.allow_policy_push", self.server.allow_policy_push),
+                            ("usb_guard.auto_lock_on_unknown_usb", self.usb_guard.auto_lock_on_unknown_usb),
+                            ("usb_guard.scan_suspicious_files", self.usb_guard.scan_suspicious_files),
+                            ("geofence.enabled", self.geofence.enabled),
+                            ("lost_mode.trigger_on_untrusted_usb", self.lost_mode.trigger_on_untrusted_usb),
                             ("phone_alerts.enabled", self.phone_alerts.enabled),
                             ("phone_alerts.include_photo", self.phone_alerts.include_photo)):
             if not isinstance(value, bool):
@@ -293,6 +345,29 @@ class AppConfig:
             raise ConfigError("phone_alerts.max_per_hour must be between 1 and 120.")
         if phone.ntfy_topic is not None and phone.ntfy_topic and not re.fullmatch(r"[A-Za-z0-9_-]{1,64}", phone.ntfy_topic):
             raise ConfigError("phone_alerts.ntfy_topic may only use letters, digits, - and _.")
+        if self.server.policy_version < 0:
+            raise ConfigError("server.policy_version cannot be negative.")
+        if self.lost_mode.failed_login_threshold < 0:
+            raise ConfigError("lost_mode.failed_login_threshold cannot be negative.")
+        if self.lost_mode.offline_deadman_days < 0:
+            raise ConfigError("lost_mode.offline_deadman_days cannot be negative.")
+        if self.lost_mode.owner_unlock_pin_hash is not None and not isinstance(self.lost_mode.owner_unlock_pin_hash, str):
+            raise ConfigError("lost_mode.owner_unlock_pin_hash must be a string or null.")
+        if not isinstance(self.lost_mode.default_message, str):
+            raise ConfigError("lost_mode.default_message must be a string.")
+        if not isinstance(self.usb_guard.trusted_devices, list) or not all(isinstance(x, str) for x in self.usb_guard.trusted_devices):
+            raise ConfigError("usb_guard.trusted_devices must be a list of strings.")
+        if not isinstance(self.geofence.trusted_wifi_ssids, list) or not all(isinstance(x, str) for x in self.geofence.trusted_wifi_ssids):
+            raise ConfigError("geofence.trusted_wifi_ssids must be a list of strings.")
+        for name, val, lo, hi in (
+            ("geofence.safe_latitude", self.geofence.safe_latitude, -90.0, 90.0),
+            ("geofence.safe_longitude", self.geofence.safe_longitude, -180.0, 180.0),
+        ):
+            if val is not None:
+                if isinstance(val, bool) or not isinstance(val, (int, float)) or not (lo <= float(val) <= hi):
+                    raise ConfigError(f"{name} must be a number between {lo} and {hi}.")
+        if isinstance(self.geofence.safe_radius_km, bool) or not isinstance(self.geofence.safe_radius_km, (int, float)) or float(self.geofence.safe_radius_km) <= 0:
+            raise ConfigError("geofence.safe_radius_km must be a positive number.")
         if self.server.url:
             stripped = self.server.url.strip()
             if not (stripped.startswith("https://") or stripped.startswith("http://")):

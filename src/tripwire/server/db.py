@@ -188,6 +188,14 @@ class FleetDatabase:
                     last_sent_at TEXT,
                     FOREIGN KEY (user_id) REFERENCES users(id) ON DELETE CASCADE
                 );
+
+                CREATE TABLE IF NOT EXISTS policies (
+                    group_name TEXT PRIMARY KEY COLLATE NOCASE,
+                    version INTEGER NOT NULL DEFAULT 1,
+                    policy_json TEXT NOT NULL DEFAULT '{}',
+                    updated_by TEXT,
+                    updated_at TEXT NOT NULL
+                );
                 """
             )
             # Columns added after v1.7; older databases get them here.
@@ -200,6 +208,10 @@ class FleetDatabase:
             self._add_column("commands", "payload_json", "TEXT NOT NULL DEFAULT '{}'")
             self._add_column("users", "notify_prefs_json", "TEXT NOT NULL DEFAULT '{}'")
             self._add_column("devices", "offline_notified", "INTEGER NOT NULL DEFAULT 0")
+            self._add_column("devices", "group_name", "TEXT NOT NULL DEFAULT 'Default'")
+            self._add_column("devices", "policy_version", "INTEGER NOT NULL DEFAULT 0")
+            self._add_column("devices", "allow_lost_mode", "INTEGER NOT NULL DEFAULT 0")
+            self._add_column("devices", "lost_mode_active", "INTEGER NOT NULL DEFAULT 0")
             self._conn.commit()
 
     def _add_column(self, table: str, column: str, declaration: str) -> None:
@@ -503,7 +515,11 @@ class FleetDatabase:
             "username": row["username"],
             "allow_remote_lock": bool(row["allow_remote_lock"]),
             "allow_remote_alarm": bool(row["allow_remote_alarm"]) if "allow_remote_alarm" in row.keys() else False,
+            "allow_lost_mode": bool(row["allow_lost_mode"]) if "allow_lost_mode" in row.keys() else False,
+            "lost_mode_active": bool(row["lost_mode_active"]) if "lost_mode_active" in row.keys() else False,
             "allow_location": bool(row["allow_location"]) if "allow_location" in row.keys() else False,
+            "group_name": row["group_name"] if "group_name" in row.keys() and row["group_name"] else "Default",
+            "policy_version": int(row["policy_version"]) if "policy_version" in row.keys() and row["policy_version"] is not None else 0,
             "agent_version": row["agent_version"],
             "last_seen_at": last_seen,
             "last_ip": row["last_ip"],
@@ -940,3 +956,159 @@ class FleetDatabase:
                 params,
             ).fetchall()
         return [dict(row) for row in rows]
+
+    # ---- Team Roles, Device Groups & Fleet Policies (v2.0) ----
+
+    def list_users(self) -> list[dict[str, Any]]:
+        with self._lock:
+            rows = self._conn.execute(
+                "SELECT id, username, role, created_at FROM users ORDER BY created_at ASC"
+            ).fetchall()
+        return [dict(row) for row in rows]
+
+    def update_user_role(self, user_id: str, role: str) -> bool:
+        clean_role = role.strip().lower()
+        if clean_role not in {"admin", "viewer"}:
+            raise ValueError("Role must be 'admin' or 'viewer'.")
+        with self._lock:
+            if clean_role != "admin":
+                admins = self._conn.execute(
+                    "SELECT COUNT(*) AS cnt FROM users WHERE role = 'admin' AND id != ?",
+                    (user_id,),
+                ).fetchone()
+                if not admins or admins["cnt"] < 1:
+                    raise ValueError("Cannot demote the last admin account.")
+            cur = self._conn.execute("UPDATE users SET role = ? WHERE id = ?", (clean_role, user_id))
+            self._conn.commit()
+            return cur.rowcount > 0
+
+    def delete_user(self, user_id: str) -> bool:
+        with self._lock:
+            row = self._conn.execute("SELECT role FROM users WHERE id = ?", (user_id,)).fetchone()
+            if not row:
+                return False
+            if row["role"] == "admin":
+                admins = self._conn.execute(
+                    "SELECT COUNT(*) AS cnt FROM users WHERE role = 'admin' AND id != ?",
+                    (user_id,),
+                ).fetchone()
+                if not admins or admins["cnt"] < 1:
+                    raise ValueError("Cannot delete the last admin account.")
+            cur = self._conn.execute("DELETE FROM users WHERE id = ?", (user_id,))
+            self._conn.commit()
+            return cur.rowcount > 0
+
+    def set_device_group(self, device_id: str, group_name: str) -> bool:
+        clean = group_name.strip() or "Default"
+        if len(clean) > 64:
+            raise ValueError("Group name must be 64 characters or fewer.")
+        with self._lock:
+            cur = self._conn.execute(
+                "UPDATE devices SET group_name = ? WHERE device_id = ?",
+                (clean, device_id),
+            )
+            self._conn.commit()
+            return cur.rowcount > 0
+
+    def update_device_policy_version(self, device_id: str, policy_version: int) -> None:
+        with self._lock:
+            self._conn.execute(
+                "UPDATE devices SET policy_version = ? WHERE device_id = ?",
+                (max(0, int(policy_version)), device_id),
+            )
+            self._conn.commit()
+
+    def update_device_lost_mode(self, device_id: str, *, active: bool, allow_lost_mode: bool | None = None) -> None:
+        with self._lock:
+            if allow_lost_mode is None:
+                self._conn.execute(
+                    "UPDATE devices SET lost_mode_active = ? WHERE device_id = ?",
+                    (1 if active else 0, device_id),
+                )
+            else:
+                self._conn.execute(
+                    "UPDATE devices SET lost_mode_active = ?, allow_lost_mode = ? WHERE device_id = ?",
+                    (1 if active else 0, 1 if allow_lost_mode else 0, device_id),
+                )
+            self._conn.commit()
+
+    def list_policies(self) -> list[dict[str, Any]]:
+        with self._lock:
+            rows = self._conn.execute(
+                "SELECT group_name, version, policy_json, updated_by, updated_at FROM policies ORDER BY group_name ASC"
+            ).fetchall()
+        results: list[dict[str, Any]] = []
+        for row in rows:
+            try:
+                settings = json.loads(row["policy_json"] or "{}")
+            except json.JSONDecodeError:
+                settings = {}
+            results.append({
+                "group_name": row["group_name"],
+                "version": row["version"],
+                "settings": settings,
+                "updated_by": row["updated_by"],
+                "updated_at": row["updated_at"],
+            })
+        return results
+
+    def upsert_policy(self, group_name: str, settings: dict[str, Any], *, updated_by: str) -> dict[str, Any]:
+        clean = group_name.strip() or "Default"
+        if len(clean) > 64:
+            raise ValueError("Group name must be 64 characters or fewer.")
+        if not isinstance(settings, dict):
+            raise ValueError("Policy settings must be a JSON object.")
+        now = _iso()
+        payload = json.dumps(settings, ensure_ascii=False, default=str)
+        with self._lock:
+            existing = self._conn.execute(
+                "SELECT version FROM policies WHERE group_name = ?", (clean,)
+            ).fetchone()
+            next_version = (int(existing["version"]) + 1) if existing else 1
+            if existing:
+                self._conn.execute(
+                    "UPDATE policies SET version = ?, policy_json = ?, updated_by = ?, updated_at = ? WHERE group_name = ?",
+                    (next_version, payload, updated_by, now, clean),
+                )
+            else:
+                self._conn.execute(
+                    "INSERT INTO policies (group_name, version, policy_json, updated_by, updated_at) VALUES (?, ?, ?, ?, ?)",
+                    (clean, next_version, payload, updated_by, now),
+                )
+            self._conn.commit()
+        return {
+            "group_name": clean,
+            "version": next_version,
+            "settings": settings,
+            "updated_by": updated_by,
+            "updated_at": now,
+        }
+
+    def pending_policy_for_device(self, device_id: str, current_version: int = 0) -> dict[str, Any] | None:
+        with self._lock:
+            dev = self._conn.execute(
+                "SELECT group_name FROM devices WHERE device_id = ?", (device_id,)
+            ).fetchone()
+            if not dev:
+                return None
+            group = dev["group_name"] or "Default"
+            row = self._conn.execute(
+                "SELECT group_name, version, policy_json, updated_at FROM policies WHERE group_name = ?",
+                (group,),
+            ).fetchone()
+            if not row and group.casefold() != "default":
+                row = self._conn.execute(
+                    "SELECT group_name, version, policy_json, updated_at FROM policies WHERE group_name = 'Default'"
+                ).fetchone()
+        if not row or int(row["version"]) <= int(current_version):
+            return None
+        try:
+            settings = json.loads(row["policy_json"] or "{}")
+        except json.JSONDecodeError:
+            return None
+        return {
+            "group_name": row["group_name"],
+            "version": int(row["version"]),
+            "settings": settings,
+            "updated_at": row["updated_at"],
+        }

@@ -15,8 +15,18 @@ from ..models import TripWireEvent
 from ..storage.vault import VaultStorage
 from .camera import CameraCapture
 from .cooldown import CooldownGate
+from .lost_mode import (
+    activate_lost_mode,
+    is_lost_mode_active,
+    is_lost_mode_ui_running,
+    load_lost_mode,
+    offline_days_since_sync,
+)
 from .notify import Alert, alert_for_event
+from .remote_alert import launch_remote_alert
+from .remote_lock import lock_workstation
 from .sync import FleetSyncClient
+from .usb_guard import extract_mount_path, is_trusted_usb, scan_mount_for_suspicious_files
 
 
 @dataclass(slots=True)
@@ -65,6 +75,8 @@ class TripWireEngine:
         notifier: Callable[[Alert], object] | None = None,
         sync_client: FleetSyncClient | None = None,
         phone_alerts: object | None = None,
+        lock_fn: Callable[[], tuple[bool, str]] = lock_workstation,
+        alert_fn: Callable[..., tuple[bool, str]] = launch_remote_alert,
     ) -> None:
         self.config = config
         self.monitors = list(monitors)
@@ -75,6 +87,7 @@ class TripWireEngine:
         self._clock = clock
         self.cooldowns = CooldownGate(clock)
         self._recent_failures: dict[str, datetime] = {}
+        self._failed_login_count: int = 0
         self._failed_login_burst: _FailedLoginBurst | None = None
         self.started_at = datetime.now(timezone.utc)
         # Last error per monitor; a repeating failure is logged once, not every poll.
@@ -85,6 +98,8 @@ class TripWireEngine:
         self.sync_client = sync_client
         # Alerts sent to the owner's phone (ntfy, Telegram or email); None when off.
         self.phone_alerts = phone_alerts
+        self._lock_fn = lock_fn
+        self._alert_fn = alert_fn
         self.screen_locked = False
 
     def poll_once(self) -> tuple[list[TripWireEvent], list[str]]:
@@ -110,13 +125,120 @@ class TripWireEngine:
             self.process_event(event)
         if not self.dry_run:
             self._flush_due_failed_login_burst()
+            self._enforce_lost_mode()
             if self.sync_client is not None and self.sync_client.is_configured:
                 self.sync_client.maybe_sync(
                     resolve_capture=getattr(self.storage, "resolve_capture", None),
                     status_info={"monitor_errors": dict(self.monitor_errors)},
                     record_audit_event=self._record_remote_audit_event,
+                    geofence=self.config.geofence,
+                    apply_policy=self._apply_remote_policy,
                 )
         return events, errors
+
+    def _state_dir(self) -> Path | None:
+        if self.sync_client is not None:
+            return self.sync_client.state_dir
+        raw = getattr(self.storage, "state_dir", None)
+        return Path(raw) if raw is not None else None
+
+    def _engage_offline_lost_mode(self, reason_tag: str) -> None:
+        state_dir = self._state_dir()
+        if state_dir is None or is_lost_mode_active(state_dir):
+            return
+        lm = self.config.lost_mode
+        state = activate_lost_mode(
+            state_dir,
+            message=lm.default_message,
+            sound=True,
+            triggered_by=reason_tag,
+            unlock_pin_hash=lm.owner_unlock_pin_hash,
+            lock_workstation=True,
+            update_lockscreen=(self._lock_fn is lock_workstation),
+        )
+        try:
+            self._lock_fn()
+        except Exception:
+            pass
+        try:
+            self._alert_fn(state.message, sound=state.sound, seconds=300, persistent=True, state_dir=state_dir)
+        except Exception:
+            pass
+        self._record_remote_audit_event(TripWireEvent(
+            event_type="LOST_MODE_ACTIVATED",
+            source="TripWire offline lost-mode trigger",
+            details={"triggered_by": reason_tag},
+        ))
+
+    def _enforce_lost_mode(self) -> None:
+        """Keep the full-screen Lost Mode window alive across reboots and kills, and check offline dead-man switch."""
+        state_dir = self._state_dir()
+        if state_dir is None:
+            return
+        deadman_days = self.config.lost_mode.offline_deadman_days
+        if deadman_days > 0 and not is_lost_mode_active(state_dir):
+            elapsed = offline_days_since_sync(state_dir)
+            if elapsed is not None and elapsed >= deadman_days:
+                self._engage_offline_lost_mode(f"offline:deadman_{deadman_days}d")
+        state = load_lost_mode(state_dir)
+        if state is not None and not is_lost_mode_ui_running(state_dir):
+            try:
+                self._alert_fn(state.message, sound=state.sound, seconds=300, persistent=True, state_dir=state_dir)
+            except Exception as exc:
+                self.logger.debug("Lost Mode relaunch failed: %s", exc)
+
+    def _apply_remote_policy(self, policy: dict) -> bool:
+        """Apply safe Fleet Console policy overrides when allow_policy_push is enabled."""
+        if not self.config.server.allow_policy_push:
+            return False
+        version = int(policy.get("version") or 0)
+        settings = policy.get("settings")
+        if version <= self.config.server.policy_version or not isinstance(settings, dict):
+            return False
+        changed = False
+        usb = settings.get("usb_guard")
+        if isinstance(usb, dict):
+            if isinstance(usb.get("trusted_devices"), list) and all(isinstance(x, str) for x in usb["trusted_devices"]):
+                self.config.usb_guard.trusted_devices = list(usb["trusted_devices"])
+                changed = True
+            if isinstance(usb.get("auto_lock_on_unknown_usb"), bool):
+                self.config.usb_guard.auto_lock_on_unknown_usb = usb["auto_lock_on_unknown_usb"]
+                changed = True
+            if isinstance(usb.get("scan_suspicious_files"), bool):
+                self.config.usb_guard.scan_suspicious_files = usb["scan_suspicious_files"]
+                changed = True
+        geo = settings.get("geofence")
+        if isinstance(geo, dict):
+            if isinstance(geo.get("enabled"), bool):
+                self.config.geofence.enabled = geo["enabled"]
+                changed = True
+            if isinstance(geo.get("trusted_wifi_ssids"), list) and all(isinstance(x, str) for x in geo["trusted_wifi_ssids"]):
+                self.config.geofence.trusted_wifi_ssids = list(geo["trusted_wifi_ssids"])
+                changed = True
+            if isinstance(geo.get("safe_radius_km"), (int, float)) and not isinstance(geo.get("safe_radius_km"), bool) and float(geo["safe_radius_km"]) > 0:
+                self.config.geofence.safe_radius_km = float(geo["safe_radius_km"])
+                changed = True
+        cam = settings.get("camera")
+        if isinstance(cam, dict):
+            if isinstance(cam.get("enabled"), bool):
+                self.config.camera.enabled = cam["enabled"]
+                changed = True
+            if isinstance(cam.get("capture_on"), list) and all(isinstance(x, str) and x.strip() for x in cam["capture_on"]):
+                self.config.camera.capture_on = list(cam["capture_on"])
+                changed = True
+        stor = settings.get("storage")
+        if isinstance(stor, dict):
+            if type(stor.get("retention_days")) is int and stor["retention_days"] >= 0:
+                self.config.storage.retention_days = stor["retention_days"]
+                changed = True
+        self.config.server.policy_version = version
+        if changed:
+            self._record_remote_audit_event(TripWireEvent(
+                event_type="POLICY_APPLIED",
+                source="TripWire fleet policy",
+                details={"policy_version": version, "group_name": policy.get("group_name")},
+            ))
+        return changed
 
     def _record_remote_audit_event(self, event: TripWireEvent) -> None:
         event.camera_status = "not_applicable"
@@ -304,16 +426,57 @@ class TripWireEngine:
             event.risk_flags.append("off_hours")
 
         event_type = event.event_type.upper()
-        if event_type == "USB_STORAGE_CONNECTED" and self.screen_locked:
-            # The Fleet Server cannot see the lock state, so the event says so.
-            event.risk_flags.append("while_locked")
+        if event_type in {"USB_STORAGE_CONNECTED", "EXTERNAL_MOUNT_ADDED"}:
+            if self.screen_locked:
+                # The Fleet Server cannot see the lock state, so the event says so.
+                event.risk_flags.append("while_locked")
+            guard = self.config.usb_guard
+            trusted = is_trusted_usb(event.details, guard.trusted_devices)
+            if trusted:
+                event.details["usb_trusted"] = True
+            elif guard.trusted_devices or guard.auto_lock_on_unknown_usb:
+                event.details["usb_trusted"] = False
+                event.risk_flags.append("untrusted_usb")
+            if guard.scan_suspicious_files and not trusted:
+                mount = extract_mount_path(event.details)
+                if mount is not None:
+                    suspicious = scan_mount_for_suspicious_files(mount)
+                    if suspicious:
+                        event.details["suspicious_files"] = suspicious
+                        event.risk_flags.append("suspicious_usb_files")
+            if (
+                guard.auto_lock_on_unknown_usb
+                and not trusted
+                and not self.dry_run
+                and event.timestamp >= self.started_at
+            ):
+                ok, lock_msg = self._lock_fn()
+                event.details["auto_lock_result"] = lock_msg
+                if ok:
+                    event.risk_flags.append("auto_locked")
+                    self.screen_locked = True
+            if (
+                self.config.lost_mode.trigger_on_untrusted_usb
+                and not trusted
+                and not self.dry_run
+                and event.timestamp >= self.started_at
+            ):
+                self._engage_offline_lost_mode("offline:untrusted_usb")
+                event.risk_flags.append("lost_mode_triggered")
         user_key = (event.username or "").casefold()
         threshold = event.timestamp - timedelta(seconds=self.config.agent.correlation_window_seconds)
         # Discard stale failures so this context stays small and predictable.
         self._recent_failures = {key: stamp for key, stamp in self._recent_failures.items() if stamp >= threshold}
         if event_type == "LOGIN_FAILED":
             self._recent_failures[user_key or "*"] = event.timestamp
+            if not self.dry_run and event.timestamp >= self.started_at:
+                self._failed_login_count += 1
+                threshold = self.config.lost_mode.failed_login_threshold
+                if threshold > 0 and self._failed_login_count >= threshold:
+                    self._engage_offline_lost_mode(f"offline:failed_logins_{self._failed_login_count}")
+                    event.risk_flags.append("lost_mode_triggered")
         elif event_type in {"LOGIN_SUCCEEDED", "SESSION_UNLOCKED"}:
+            self._failed_login_count = 0
             matching = self._recent_failures.get(user_key) if user_key else None
             wildcard = self._recent_failures.get("*")
             if matching or wildcard:
@@ -322,6 +485,9 @@ class TripWireEngine:
                 if timedelta(0) <= delta <= timedelta(seconds=self.config.agent.correlation_window_seconds):
                     event.risk_flags.append("success_after_recent_failure")
                     event.details.setdefault("correlation", "success_after_recent_failure")
+                    # Windows writes up to four records for one unlock; warn once.
+                    self._recent_failures.pop(user_key, None)
+                    self._recent_failures.pop("*", None)
 
     @staticmethod
     def _is_off_hours(value: local_time, start_text: str, end_text: str) -> bool:

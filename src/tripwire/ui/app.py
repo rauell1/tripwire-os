@@ -73,6 +73,7 @@ from .viewer import PhotoViewer
 EVENT_LABELS: dict[str, str] = {
     "LOGIN_FAILED": "Wrong Password Attempt",
     "EVENT_BURST_SUMMARY": "Repeated Wrong Passwords",
+    "APP_PASSWORD_CHECK": "Password Check by an App",
     "LOGIN_SUCCEEDED": "Login Succeeded",
     "SESSION_UNLOCKED": "Screen Unlocked",
     "SESSION_LOCKED": "Screen Locked",
@@ -292,6 +293,7 @@ def protection_next_step_text(profile: HostProtectionProfile, can_enable_bitlock
 EVIDENCE_FILTER_CODES: tuple[str, ...] = (
     "LOGIN_FAILED",
     "EVENT_BURST_SUMMARY",
+    "APP_PASSWORD_CHECK",
     "LOGIN_SUCCEEDED",
     "SESSION_UNLOCKED",
     "SESSION_LOCKED",
